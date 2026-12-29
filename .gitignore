@@ -1,0 +1,5 @@
+build/
+*.bin
+*.cso
+__pycache__/
+.vs/
