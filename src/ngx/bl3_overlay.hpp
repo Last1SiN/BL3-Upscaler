@@ -19,6 +19,7 @@ struct Frame {
   std::array<Layer,3> layers{}; // counters, panel, virtual cursor
 };
 struct Pointer {POINT pos{}; bool down{},pressed{},software{};};
+uint64_t OutputSize() noexcept;
 void Publish(Frame frame) noexcept;
 void Hide() noexcept;
 Pointer ReadPointer(HWND host,int w,int h) noexcept;

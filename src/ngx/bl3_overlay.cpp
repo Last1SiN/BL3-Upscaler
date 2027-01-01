@@ -22,7 +22,24 @@ Frame latest;
 std::atomic<HWND> active{};
 std::atomic<ULONGLONG> interactiveUntil{};
 std::atomic<int> dx{},dy{};
-std::atomic<bool> clicked{};
+std::atomic<uint64_t> outputSize{};
+void TrackOutput(IDXGISwapChain* sc){
+  DXGI_SWAP_CHAIN_DESC desc{};
+  if(SUCCEEDED(sc->GetDesc(&desc))&&desc.OutputWindow&&desc.BufferDesc.Width>=320&&desc.BufferDesc.Height>=180)
+    outputSize=uint64_t(desc.BufferDesc.Height)<<32|desc.BufferDesc.Width;
+}
+std::atomic<unsigned> presses{};
+std::atomic<bool> rawButtons{};
+bool RawButtonsOnly(){
+  RAWINPUTDEVICE devices[32]{};
+  UINT count=32;
+  const auto n=GetRegisteredRawInputDevices(devices,&count,sizeof(RAWINPUTDEVICE));
+  if(n>32)return false;
+  for(UINT i=0;i<n;++i)
+    if(devices[i].usUsagePage==1&&devices[i].usUsage==2)
+      return (devices[i].dwFlags&RIDEV_NOLEGACY)==RIDEV_NOLEGACY;
+  return false;
+}
 HWND inputHost{};
 HHOOK inputHook{};
 POINT virtualPos{};
@@ -38,6 +55,7 @@ LRESULT CALLBACK Messages(int code,WPARAM mode,LPARAM address){
         RAWINPUT raw{};UINT size=sizeof raw;
         if(GetRawInputData(reinterpret_cast<HRAWINPUT>(msg.lParam),RID_INPUT,&raw,&size,sizeof(RAWINPUTHEADER))==sizeof raw&&
            raw.header.dwType==RIM_TYPEMOUSE){
+          if(rawButtons.load()&&(raw.data.mouse.usButtonFlags&RI_MOUSE_LEFT_BUTTON_DOWN))++presses;
           if(!(raw.data.mouse.usFlags&MOUSE_MOVE_ABSOLUTE)){
             dx+=raw.data.mouse.lLastX;dy+=raw.data.mouse.lLastY;
           }
@@ -46,7 +64,7 @@ LRESULT CALLBACK Messages(int code,WPARAM mode,LPARAM address){
           msg.message=WM_NULL;
         }
       }else if(msg.message>=WM_MOUSEFIRST&&msg.message<=WM_MOUSELAST){
-        if(msg.message==WM_LBUTTONDOWN||msg.message==WM_LBUTTONDBLCLK)clicked=true;
+        if(!rawButtons.load()&&(msg.message==WM_LBUTTONDOWN||msg.message==WM_LBUTTONDBLCLK))++presses;
         msg.message=WM_NULL;
       }
     }
@@ -56,7 +74,7 @@ LRESULT CALLBACK Messages(int code,WPARAM mode,LPARAM address){
 void Unbind(){
   interactiveUntil=0;
   if(inputHook)UnhookWindowsHookEx(inputHook);
-  inputHook=nullptr;inputHost=nullptr;clicked=false;virtualMode=false;
+  inputHook=nullptr;inputHost=nullptr;presses=0;virtualMode=false;
 }
 constexpr UINT slots=4;
 struct Layer12 { Image image; ComPtr<ID3D12Resource> buffer; };
@@ -309,7 +327,10 @@ void Before(IDXGISwapChain* chain,UINT flags){
   const auto hr=renderer->Render(chain,frame);
   if(hr==S_OK){
     ++draws;
-    if(frame.menu)interactiveUntil=GetTickCount64()+350;
+    if(frame.menu){
+      std::lock_guard lock(publishLock);
+      if(latest.menu&&latest.host==frame.host)interactiveUntil=GetTickCount64()+350;
+    }
   }else if(FAILED(hr)){
     error=hr;retry=GetTickCount64()+3000;
   }
@@ -329,11 +350,15 @@ void Drain(){
   if(!renderer->dx12.Drain())error=DXGI_ERROR_WAS_STILL_DRAWING;
 }
 HRESULT STDMETHODCALLTYPE OnResize(IDXGISwapChain* sc,UINT count,UINT w,UINT h,DXGI_FORMAT fmt,UINT flags){
-  Drain();return resize(sc,count,w,h,fmt,flags);
+  Drain();
+  auto result=resize(sc,count,w,h,fmt,flags);
+  if(SUCCEEDED(result))TrackOutput(sc);
+  return result;
 }
 HRESULT STDMETHODCALLTYPE OnResize1(IDXGISwapChain3* sc,UINT count,UINT w,UINT h,DXGI_FORMAT fmt,UINT flags,const UINT* nodes,IUnknown*const* queues){
   Drain();
   auto result=resize1(sc,count,w,h,fmt,flags,nodes,queues);
+  if(SUCCEEDED(result))TrackOutput(sc);
   if(SUCCEEDED(result)&&queues&&count){
     ComPtr<ID3D12CommandQueue> q;
     bool same=queues[0]&&SUCCEEDED(queues[0]->QueryInterface(IID_PPV_ARGS(&q)));
@@ -371,6 +396,7 @@ void Attach(IUnknown* owner,IDXGISwapChain* sc){
     Hook(sc3.Get(),39,OnResize1,resize1);
     Hook(sc3.Get(),22,OnPresent1,present1);
   }
+  TrackOutput(sc);
   ++chains;
 }
 HRESULT STDMETHODCALLTYPE OnCreate(IDXGIFactory* self,IUnknown* owner,DXGI_SWAP_CHAIN_DESC* desc,IDXGISwapChain** out){
@@ -396,11 +422,14 @@ bool Install(FILE* log) noexcept {
   Bl3LiveSession::Log(log,"In-game UI | DXGI factory hooks=%u\n",unsigned(ok));
   return ok;
 }
+uint64_t OutputSize() noexcept {return outputSize.load();}
 void Publish(Frame frame) noexcept {
-  if(!frame.menu&&inputHost)Unbind();
+  const bool release=!frame.menu&&inputHost;
+  if(release)Unbind();
   if(!frame.layers[0].image&&!frame.layers[1].image)frame.host=nullptr;
   std::lock_guard guard(publishLock);
   latest=std::move(frame);active=latest.host;
+  if(!latest.menu)interactiveUntil=0;
 }
 void Hide() noexcept {
   if(active.load()||inputHost)Publish({});
@@ -408,7 +437,7 @@ void Hide() noexcept {
 Pointer ReadPointer(HWND host,int w,int h) noexcept {
   if(inputHost!=host){
     Unbind();
-    inputHost=host;dx=0;dy=0;
+    inputHost=host;rawButtons=RawButtonsOnly();dx=0;dy=0;
     wasDown=(GetAsyncKeyState(VK_LBUTTON)&0x8000)!=0;
     DWORD pid=0;const DWORD tid=GetWindowThreadProcessId(host,&pid);
     if(tid&&pid==GetCurrentProcessId())
@@ -427,7 +456,9 @@ Pointer ReadPointer(HWND host,int w,int h) noexcept {
   }
   virtualMode=hidden;
   const bool down=(GetAsyncKeyState(VK_LBUTTON)&0x8000)!=0;
-  bool press=clicked.exchange(false)||(down&&!wasDown);
+  // Poll only for drag state. A delayed WM_LBUTTONDOWN is the same physical press.
+  const bool press=inputHook?presses.load()!=0:down&&!wasDown;
+  if(inputHook&&press)--presses;
   wasDown=down;
   return {pos,down,press&&GetTickCount64()<interactiveUntil.load(),hidden};
 }

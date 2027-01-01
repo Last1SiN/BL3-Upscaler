@@ -630,6 +630,7 @@ struct StartupView {
   std::atomic<unsigned> views{},missing_motion{};
   Row scratch{};
   uint64_t active{},display{};
+  std::atomic<uint64_t> lastView{};
   void Capture(uintptr_t view,uintptr_t velocity){
     if(!requested.load()||device.load()||reading.test_and_set())return;
     if(requested.load()&&view>=65536&&view<0x00007fffffff0000ULL&&
@@ -641,7 +642,8 @@ struct StartupView {
       auto extent=[](uint64_t size){
         return uint32_t(size)>=320&&uint32_t(size)<=16384&&(size>>32)>=180&&(size>>32)<=16384;
       };
-      if(extent(input)&&extent(output)&&Graph::MainGeometry(input,output,0)){
+      lastView=output;
+      if(extent(input)&&extent(output)&&Graph::MainGeometry(input,output,overlay::OutputSize())){
         const auto aa=uint32_t(Word(view+0x1a10));
         if(aa<=3)native_aa_seen.store(aa!=0);
         scratch.valid=scratch.texture_mask=scratch.object_mask=scratch.bound=0;
@@ -710,9 +712,12 @@ uintptr_t OnBuild(uintptr_t self,uintptr_t cmd,uintptr_t view,uintptr_t velocity
     const auto vel=velocity?Word(velocity):0;
     DWORD owner=0;
     const DWORD tid=GetCurrentThreadId();
+    // A loading view may precede the game viewport. Never lock to its dimensions.
+    const auto viewport=overlay::OutputSize();
+    startup_view.lastView=Word(view+0x370);
     const bool mainView=!Word(view+0x368)&&!Word(view+0x1aa0)&&
       Bl3SceneQueue::Pointer(Word(view+0x1ab0))&&
-      Graph::MainGeometry(Word(view+0x1aa8),Word(view+0x370),startup_view.display);
+      Graph::MainGeometry(Word(view+0x1aa8),Word(view+0x370),viewport?viewport:startup_view.display);
     if(mainView&&aa<=3){
       native_aa_seen.store(aa!=0);
       if(aa&&route_ready.load())stock_scene=true;
@@ -1482,6 +1487,10 @@ struct Controls {
       }
       panel.Deferred(false);
     }
+    auto logViewport=[&]{
+      const auto size=overlay::OutputSize(),seen=startup_view.lastView.load();
+      Bl3LiveSession::Log(out,"viewport=%ux%u last_view=%ux%u\n",unsigned(size),unsigned(size>>32),unsigned(seen),unsigned(seen>>32));
+    };
     auto nextCheck=GetTickCount64()+5000;
     auto* builder=reinterpret_cast<void*>(image_base+Graph::kBuilder);
     if(root){
@@ -1505,6 +1514,7 @@ struct Controls {
         Bl3LiveSession::Log(out,"startup motion requests=%u\n",motion_requests.load());
         while(startup_view.reading.test())Sleep(1);
         auto* device=startup_view.device.exchange(nullptr);
+        logViewport();
         Preload(device,*root,out);
         device->Release();
         Bl3LiveSession::Log(out,"%s","renderer=DX12 verified=1\n");
@@ -1513,6 +1523,7 @@ struct Controls {
       if(checking&&GetTickCount64()>=nextCheck){
         Bl3LiveSession::Log(out,"startup wait views=%u missing_motion=%u motion_requests=%u\n",
           startup_view.views.load(),startup_view.missing_motion.load(),motion_requests.load());
+        logViewport();
         nextCheck=GetTickCount64()+15000;
       }
       const auto state=checking&&(pending||restore)?(native_aa_seen.load()?L"Turn off in-game anti-aliasing":L"Waiting for DX12 scene"):refused?L"OFF - mode unavailable":L"Off";
@@ -1713,6 +1724,8 @@ bool Observe(FILE* out,unsigned cycle,Controls& control,const fs::path& root) {
       cursor.load()-view.token<4;
     if(!started&&now>=nextDiagnostic){
       nextDiagnostic=now+15000;
+      const auto size=overlay::OutputSize(),seen=startup_view.lastView.load();
+      Bl3LiveSession::Log(out,"viewport=%ux%u last_view=%ux%u\n",unsigned(size),unsigned(size>>32),unsigned(seen),unsigned(seen>>32));
       Bl3LiveSession::Log(out,"scene wait builds=%u motion_requests=%u init=%u valid=%u bound=%u decoded=%u boundary=%u format=%u dxgi=%u blocked=%llx candidate=%llx chain=%llx,%llx,%llx,%llx\n",
         snapshot.builds,motion_requests.load(),view.init,view.valid,view.bound,unsigned(view.decoded),view.boundary,view.format,scene_dxgi.load(),view.blocked,view.candidate,view.chain[0],view.chain[1],view.chain[2],view.chain[3]);
     }

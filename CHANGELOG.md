@@ -1,5 +1,13 @@
 # BL3 Upscaler changelog
 
+## 0.9.4 Beta
+
+- Fixed upscaling getting stuck on “Waiting for scene” when using launch options such as `-nostartupmovies`.
+- Fixed incorrect scene resolution detection during startup.
+- Fixed occasional double clicks in dropdown menus.
+- Fixed delayed mouse input in-game after closing the overlay.
+- Improved diagnostic logging.
+
 ## 0.9.3 Beta
 
 - Reworked the settings menu and FPS counter. Both are now rendered directly in-game.
