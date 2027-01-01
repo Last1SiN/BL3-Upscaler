@@ -1,4 +1,4 @@
-# BL3 Upscaler 0.9 Beta source
+# BL3 Upscaler 0.9.3 Beta source
 
 Standalone build for Windows x64. The runtime DLLs are embedded unchanged.
 

@@ -216,7 +216,7 @@ class EngineEvaluation final {
       else if(pct<=54)quality=RuntimeQuality::max_performance;
       else if(pct<=63)quality=RuntimeQuality::balanced;
       // UltraQuality (77%) is rejected by the installed nvngx_dlss.dll with
-      // 0xBAD00010 (UnsupportedParameter) вЂ” audit810. 72..<100% falls back to
+      // 0xBAD00010 (UnsupportedParameter) РІР‚вЂќ audit810. 72..<100% falls back to
       // "Quality" (67%), the closest supported preset.
       else if(f.active[0]==f.display[0]&&f.active[1]==f.display[1])quality=RuntimeQuality::dlaa;
       else quality=RuntimeQuality::max_quality;
@@ -224,10 +224,11 @@ class EngineEvaluation final {
     const RuntimeConfig config{f.active[0],f.active[1],f.display[0],f.display[1],quality,1};
     // Scene decode proved zero origin. Only exact-size RGBA16F views can
     // bypass the crop. Keep the same allocation layout across slot reuse.
-    const bool borrow=direct&&routed&&f.active==f.backing;
+    const bool borrow=direct&&routed&&f.active==f.backing&&inputs[0]&&
+      inputs[0]->GetDesc().Format==DXGI_FORMAT_R16G16B16A16_FLOAT;
     const bool reuse=started_;
     if(reuse) {
-      if(borrow_color_!=borrow||!completed_||executed_||direct!=direct_||routed!=routed_||(!direct&&(!gate_||!scene_ready_))||(!stream_&&!runtime_.Ready())||queue_.Get()!=queue||
+      if(!completed_||executed_||direct!=direct_||routed!=routed_||(!direct&&(!gate_||!scene_ready_))||(!stream_&&!runtime_.Ready())||queue_.Get()!=queue||
          config_!=config||generation_==UINT64_MAX)return false;
       completed_=submitted_=scene_ready_=false;
       scene_.Reset();route_.Reset();gate_=nullptr;
@@ -238,6 +239,10 @@ class EngineEvaluation final {
       if(FAILED(queue->GetDevice(IID_PPV_ARGS(&device_))))return false;
       queue_=queue;
       config_=config;
+    }
+    if(borrow_color_!=borrow){
+      borrow_color_=borrow;
+      bindings_valid_=false;
     }
     output_size_=f.display;
     // Reuse only after Finish and while all original COM references are held.
@@ -291,6 +296,12 @@ class EngineEvaluation final {
     heap.Type=D3D12_HEAP_TYPE_DEFAULT;
     heap.CreationNodeMask=heap.VisibleNodeMask=1;
     if(reuse) {
+      if(!borrow&&!targets_[0]){
+        const D3D12_RESOURCE_DESC color{D3D12_RESOURCE_DIMENSION_TEXTURE2D,0,f.active[0],f.active[1],1,1,
+          formats[0],{1,0},D3D12_TEXTURE_LAYOUT_UNKNOWN,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        if(FAILED(device_->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&color,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,nullptr,IID_PPV_ARGS(&targets_[0]))))return false;
+      }
       TransitionBatch(direct?3:4,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       if constexpr(direct)if(!routed)Transition(3,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
     }
@@ -472,6 +483,7 @@ class EngineEvaluation final {
   bool Selected() const noexcept {return completed_&&scene_ready_&&publish_.Selected();}
   bool Completed() const noexcept {return completed_;}
 
+  bool Executed()const noexcept {return executed_;}
   bool Submitted()const noexcept{return submitted_&&executed_;}
   bool CameraReset()const noexcept{return camera_reset_;}
   bool ResetRequested()const noexcept{return input_.reset!=0;}

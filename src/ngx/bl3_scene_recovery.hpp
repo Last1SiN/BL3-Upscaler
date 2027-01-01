@@ -41,7 +41,7 @@ class SceneRecovery {
       const auto state=tex==input?before:after;
       if(FAILED(tex->GetDevice(IID_PPV_ARGS(&owner)))||device.Get()!=owner.Get()||
          d.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||d.Width!=size[0]||d.Height!=size[1]||
-         d.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT||d.MipLevels!=1||d.DepthOrArraySize!=1||
+         (d.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT&&!(tex==input&&d.Format==DXGI_FORMAT_R11G11B10_FLOAT))||d.MipLevels!=1||d.DepthOrArraySize!=1||
          d.SampleDesc.Count!=1||d.SampleDesc.Quality||d.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE||
          (state==4&&!(d.Flags&D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))||
          ((state==8||tex==output)&&!(d.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))return false;

@@ -1,5 +1,6 @@
 #pragma once
 #include "bl3_live_session.hpp"
+#include "bl3_overlay.hpp"
 #include "bl3_model_preset.hpp"
 #include <windows.h>
 #include <windowsx.h>
@@ -12,11 +13,11 @@
 namespace bl3::ngx {
 
 class Bl3Panel {
+  friend struct PanelSmoke;
  public:
   using Snapshot=Bl3LiveSession::Snapshot;
   enum class Action { none,toggle,preset,mode };
  private:
-  static constexpr wchar_t name_[]=L"BL3Upscaler.StatusPanel";
   static constexpr const wchar_t* labels[]={L"Enable / disable",L"Show overlay",L"Next mode",L"Next model",L"Show FPS"};
   static constexpr const wchar_t* modes[]={L"Game scale",L"DLAA  (100%)",L"Quality  (66.7%)",L"Balanced  (58.3%)",L"Performance  (50%)",L"Ultra Performance  (33.3%)"};
   static constexpr const wchar_t* positions[]={L"Top left",L"Top center",L"Top right",L"Right center",L"Bottom right",L"Bottom center",L"Bottom left",L"Left center"};
@@ -31,8 +32,11 @@ class Bl3Panel {
   static_assert(std::size(preset_labels)==std::size(presets)&&std::size(preset_help)==std::size(presets));
   static constexpr unsigned defaults[]={VK_F8,VK_F9,VK_F7,VK_F10,VK_F6};
   static constexpr const wchar_t* options[]={L"Enable",L"Panel",L"Mode",L"Preset",L"FPS"};
-  HWND window_{},counter_{};
-  HINSTANCE module_{};
+  overlay::Image panelImage_,fpsImage_,cursorImage_;
+  unsigned firstDraw_{},reportedChains_{};
+  HRESULT lastError_{};
+  bool awaitingDraw_{};
+  ULONGLONG checkAfter_{};
   FILE* log_{};
   std::wstring ini_;
   const uint32_t* frame_{};
@@ -45,11 +49,16 @@ class Bl3Panel {
   const wchar_t* notice_=L"";
   private_output::ModelHint game_preset_=private_output::ModelHint::automatic;
   int tab_{};
-  bool open_{},always_{},dirty_=true,editable_{},failed_{};
+  unsigned renderer_{};
+  bool announced_{};
+  const wchar_t* RendererMessage()const noexcept{
+    return renderer_==11?L"Switch to DX12 and restart the game.":L"Checking the graphics API...";
+  }
+  bool open_{},always_{},dirty_=true,editable_{};
   unsigned fsr_{},effective_{};
   bool legacy_{},dlss_ok_=true,int8_ok_{};
   std::wstring adapter_;
-  bool ngx_ready_{},fsr_pending_{};
+  bool deferred_{},ngx_ready_{},fsr_pending_{};
   int spinner_=-1;
   bool preparing_full_{};
   unsigned auto_fsr_{};
@@ -73,12 +82,14 @@ class Bl3Panel {
   int painted_=-2;
   POINT start_{};
   RECT original_{};
-  uint64_t toast_end_{},retry_{},probe_{};
-  int hit_=-1;
+  uint64_t toast_end_{};
   Action pending_=Action::none;
 
   void Note(const char* event,int a=0,int b=0)const noexcept{
-    if(log_){Bl3LiveSession::Log(log_,"panel event=%s open=%u a=%d b=%d\n",event,unsigned(open_),a,b);std::fflush(log_);}
+    if(!log_)return;
+    if(!std::strcmp(event,"settings-key"))Bl3LiveSession::Log(log_,"Settings | %s\n",open_?"open":"closed");
+    else if(!std::strcmp(event,"toggle-request"))Bl3LiveSession::Log(log_,"Toggle | %s mode=%d\n",a?"FSR":"DLSS",b);
+    else Bl3LiveSession::Log(log_,"Overlay | %s error=%d\n",event,a);
   }
   int Read(const wchar_t* section,const wchar_t* k,int d)const noexcept{
     return int(GetPrivateProfileIntW(section,k,d,ini_.c_str()));
@@ -121,8 +132,9 @@ class Bl3Panel {
   }
   void Change(unsigned id)noexcept{
     dirty_=true;notice_=L"";
+    if(renderer_!=12&&id!=1){Toast();return;}
     if(id==1){menu_=-1;open_=!open_;toast_end_=0;capture_=-1;hover_=-1;Note("settings-key",int(keys_[1]));}
-    else if(id==0)pending_=Action::toggle;
+    else if(id==0){Note("toggle-request",int(fsr_),int(mode_));pending_=Action::toggle;}
     else if(id==4){always_=!always_;Save(L"Overlay",L"AlwaysFPS",always_);}
     else if(id==5){position_=(position_+1)%8;Save(L"Overlay",L"Position",int(position_));painted_=-2;}
     else if(!editable_)notice_=L"Wait for the upscaler to start";
@@ -135,6 +147,7 @@ class Bl3Panel {
   static constexpr int MenuSizeForPresets()noexcept{return int(std::size(presets));}
   int MenuSize()const noexcept{return menu_==11?1+int(dlss_ok_)+int(int8_ok_):menu_==2?6:menu_==3?MenuSizeForPresets():8;}
   int Hit(int x,int y)const noexcept{
+    if(renderer_!=12)return y<D(32)&&x>=w_-D(34)?1:-1;
     if(x>=D(12)&&x<w_-D(12)&&y>=D(38)&&y<D(66))return 13+(x-D(12))*3/(w_-2*D(12));
     if(menu_>=0){
       const int offset=y-D(MenuStart());
@@ -161,17 +174,18 @@ class Bl3Panel {
     return -1;
   }
   void Fit()noexcept{
-    w_=std::clamp(w_,D(454),client_w_);h_=std::clamp(h_,D(413),client_h_);
+    w_=std::clamp(w_,(std::min)(D(454),client_w_),client_w_);
+    h_=std::clamp(h_,(std::min)(D(413),client_h_),client_h_);
     x_=std::clamp(x_,0,client_w_-w_);y_=std::clamp(y_,0,client_h_-h_);
   }
   void FinishDrag()noexcept{
     if(!drag_)return;
     drag_=0;
-    if(GetCapture()==window_)ReleaseCapture();
+
     Save(L"Overlay",L"Left",x_);Save(L"Overlay",L"Top",y_);
     Save(L"Overlay",L"Width",w_);Save(L"Overlay",L"Height",h_);
   }
-  void Mouse(HWND win,UINT msg,int x,int y)noexcept{
+  void Mouse(UINT msg,int x,int y)noexcept{
     const int id=Hit(x,y);
     if(msg==WM_LBUTTONUP){FinishDrag();return;}
     if(msg==WM_MOUSEMOVE){
@@ -199,8 +213,8 @@ class Bl3Panel {
       return;
     }
     if(id==19||id==20){
-      if(!GetCursorPos(&start_))return;
-      original_={x_,y_,w_,h_};drag_=id;SetCapture(win);return;
+      start_={x+x_,y+y_};
+      original_={x_,y_,w_,h_};drag_=id;return;
     }
     dirty_=true;notice_=L"";capture_=-1;
     if(id==11||id==2||id==3||id==5){
@@ -214,39 +228,47 @@ class Bl3Panel {
       up_.fill(false);notice_=L"Hotkeys reset";
     }else if(id>=0&&id<=5)Change(unsigned(id));
   }
-  static LRESULT CALLBACK Proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) noexcept {
-    if(msg==WM_NCCREATE)SetWindowLongPtrW(hwnd,GWLP_USERDATA,
-      reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams));
-    auto* p=reinterpret_cast<Bl3Panel*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
-    if(msg==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
-    if(p&&p->open_&&hwnd==p->window_){
-      if(msg==WM_NCHITTEST)return HTCLIENT;
-      if(msg==WM_ERASEBKGND)return 1;
-      if(msg==WM_PRINTCLIENT){p->Paint(reinterpret_cast<HDC>(wp),p->w_,p->h_,false);return 0;}
-      if(msg==WM_PAINT){
-        PAINTSTRUCT ps{};
-        auto target=BeginPaint(hwnd,&ps);
-        if(target){
-          auto buffer=CreateCompatibleDC(target);
-          auto image=buffer?CreateCompatibleBitmap(target,p->w_,p->h_):nullptr;
-          if(image){
-            auto old=SelectObject(buffer,image);
-            p->Paint(buffer,p->w_,p->h_,false);
-            if(!BitBlt(target,0,0,p->w_,p->h_,buffer,0,0,SRCCOPY))
-              p->Paint(target,p->w_,p->h_,false);
-            SelectObject(buffer,old);
-            DeleteObject(image);
-          }else p->Paint(target,p->w_,p->h_,false);
-          if(buffer)DeleteDC(buffer);
-        }
-        EndPaint(hwnd,&ps);
-        return 0;
+  // Text and shapes are rasterized off-screen only when their content changes.
+  // Never hand GDI objects or the controller's writable pixels to Present.
+  overlay::Image Raster(int w,int h,bool counter) const noexcept {
+    if(w<1||h<1||uint64_t(w)*h>16*1024*1024)return {};
+    std::shared_ptr<overlay::Bitmap> img;
+    try{
+      img=std::make_shared<overlay::Bitmap>();
+      img->w=w;img->h=h;img->bgra.resize(size_t(w)*h);
+    }catch(...){return {};}
+    HDC dc=CreateCompatibleDC(nullptr);
+    if(!dc)return {};
+    BITMAPINFO info{};
+    auto& hdr=info.bmiHeader;
+    hdr.biSize=sizeof hdr;hdr.biWidth=w;hdr.biHeight=-h;
+    hdr.biPlanes=1;hdr.biBitCount=32;
+    void* bits=nullptr;
+    auto dib=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+    auto old=dib?SelectObject(dc,dib):nullptr;
+    if(old){
+      Paint(dc,w,h,counter);
+      GdiFlush();
+      auto* src=static_cast<const uint32_t*>(bits);
+      const uint32_t alpha=counter?0xe8000000u:0xff000000u;
+      for(auto& color:img->bgra)color=(*src++&0xffffffu)|alpha;
+      SelectObject(dc,old);
+    }
+    if(dib)DeleteObject(dib);
+    DeleteDC(dc);
+    if(!old)return {};
+    return img;
+  }
+  static overlay::Image Arrow() noexcept {
+    try{
+      auto img=std::make_shared<overlay::Bitmap>();
+      img->w=16;img->h=21;img->bgra.resize(16*21);
+      for(int y=0;y<20;y++)for(int x=0;x<16;x++){
+        if((y<=15&&x<=y&&x<=14&&x+y<=22)||(y>=9&&x>=y/2-1&&x<=y/2+3))
+          img->bgra[y*16+x]=x==0||x==y||x+y==22||y==19?0xff10151cu:0xffffffffu;
       }
-      if(msg==WM_LBUTTONDOWN||msg==WM_LBUTTONUP||msg==WM_MOUSEMOVE){
-        p->Mouse(hwnd,msg,GET_X_LPARAM(lp),GET_Y_LPARAM(lp));return 0;
-      }
-    }else if(msg==WM_NCHITTEST)return HTTRANSPARENT;
-    return DefWindowProcW(hwnd,msg,wp,lp);
+      return img;
+    }catch(...){return {};}
   }
   const wchar_t* AutomaticLabel()const noexcept{
     constexpr RuntimeQuality qualities[]={RuntimeQuality::dlaa,RuntimeQuality::max_quality,
@@ -283,6 +305,17 @@ class Bl3Panel {
       if(rate_.fps<0)wcscpy_s(buf,L"-- FPS");
       else swprintf_s(buf,L"%d FPS",rate_.fps);
       text(0,4,w,buf,fg,DT_CENTER);
+    }else if(renderer_!=12){
+      if(open_){
+        box(0,0,w,D(32),blue);
+        text(D(12),4,w-D(56),L"BL3 Upscaler  0.9.3 Beta",fg);
+        text(w-D(33),4,D(33),L"X",fg,DT_CENTER);
+        text(D(12),44,w-D(24),renderer_==11?L"DirectX 11 detected":L"Waiting for the game",dim);
+        text(D(12),73,w-D(24),RendererMessage(),fg);
+      }else{
+        box(0,0,D(3),h,blue);
+        text(D(12),5,w-D(20),RendererMessage(),fg);
+      }
     }else if(!open_){
       wchar_t buf[96]{},key[48]{};
       KeyName(keys_[1],key);
@@ -290,7 +323,7 @@ class Bl3Panel {
       box(0,0,D(3),h,blue);text(D(12),5,w-D(20),buf,fg);
     }else{
       const int pad=D(12),split=w*39/100;
-      box(0,0,w,D(32),blue);text(pad,4,w-D(60),L"BL3 Upscaler  0.9 Beta",fg);
+      box(0,0,w,D(32),blue);text(pad,4,w-D(60),L"BL3 Upscaler  0.9.3 Beta",fg);
       text(w-D(33),4,D(33),L"X",fg,DT_CENTER);
       const auto item=[&](int id,int y,const wchar_t* label,const wchar_t* value,bool fixed=false){
         text(pad,y,split-pad,label,fg);
@@ -307,7 +340,7 @@ class Bl3Panel {
         text(x,39,width,tabs[i],selected?fg:dim,DT_CENTER);
       }
       if(tab_==2){
-        text(pad,80,w-2*pad,L"BL3 Upscaler  0.9 Beta",fg);
+        text(pad,80,w-2*pad,L"BL3 Upscaler  0.9.3 Beta",fg);
         text(pad,108,w-2*pad,L"Development: OpenAI Codex and DeepSeek",fg);
         text(pad,134,w-2*pad,L"Design, testing & QA: Last1SiN",dim);
         text(pad,170,w-2*pad,L"Third-party components",fg);
@@ -349,9 +382,9 @@ class Bl3Panel {
           Int8()?L"Experimental on NVIDIA. May be slower than native.":Display()?L"AMD FidelityFX Super Resolution":
           legacy_&&!preview?L"Automatic uses K on RTX 20 and 30 series.":preset_help[preview],dim);
         box(pad,D(359),w-2*pad,D(1),bar);
-        text(pad,362,w-2*pad,adapter_.empty()?L"Detecting GPU...":adapter_.c_str(),dim);
+        text(pad,362,w-2*pad,deferred_?L"GPU detection starts when enabled.":adapter_.empty()?L"Detecting GPU...":adapter_.c_str(),dim);
         const int recommended=Recommended();
-        text(pad,385,w-2*pad,recommended==0?
+        text(pad,385,w-2*pad,deferred_?L"":recommended==0?
           (legacy_?L"Recommended: DLSS (K)":L"Recommended: DLSS (Automatic)"):
           recommended==1?(auto_fsr_==4?L"Recommended: FSR 4.1.2 (Automatic)":L"Recommended: FSR 3.1.6 (Automatic)"):
           dlss_ok_||fsr_pending_?L"Checking upscaler support...":L"No recommended upscaler available",fg);
@@ -378,68 +411,19 @@ class Bl3Panel {
     }
     SelectObject(dc,old);DeleteObject(font);
   }
-  static void Hide(HWND& hwnd)noexcept{
-    if(hwnd){DestroyWindow(hwnd);hwnd=nullptr;}
-  }
-  bool Show(HWND& hwnd,int x,int y,int w,int h,bool fps) noexcept{
-    if(!module_){
-      HINSTANCE module=nullptr;
-      if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-          name_,&module))return false;
-      WNDCLASSW cls{};cls.lpfnWndProc=Proc;cls.hInstance=module;cls.lpszClassName=name_;
-      cls.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
-      if(!RegisterClassW(&cls))return false;
-      module_=module;
-    }
-    // Use a standard opaque popup for settings. Only passive surfaces
-    // use layered windows. Never activate the popup or take game focus.
-    if(open_&&!fps){
-      if(!hwnd){
-        hwnd=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST,
-          name_,L"BL3 Upscaler Settings",WS_POPUP,x,y,w,h,nullptr,nullptr,module_,this);
-        hit_=-1;probe_=0;
-      }
-      if(!hwnd||!SetWindowPos(hwnd,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW))return false;
-      return RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW)&&IsWindowVisible(hwnd);
-    }
-    if(!hwnd)hwnd=CreateWindowExW(WS_EX_LAYERED|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|
-      WS_EX_TRANSPARENT,name_,L"BL3 Upscaler",WS_POPUP,0,0,0,0,nullptr,nullptr,module_,this);
-    if(!hwnd)return false;
-    auto dc=CreateCompatibleDC(nullptr);
-    if(!dc)return false;
-    BITMAPINFO info{};
-    auto& hdr=info.bmiHeader;
-    hdr.biSize=sizeof hdr;hdr.biWidth=w;hdr.biHeight=-h;
-    hdr.biPlanes=1;hdr.biBitCount=32;hdr.biCompression=BI_RGB;
-    void* bits=nullptr;
-    auto image=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
-    if(!image){DeleteDC(dc);return false;}
-    auto old=SelectObject(dc,image);
-    POINT dst{x,y},source{};
-    SIZE size{w,h};
-    BLENDFUNCTION blend{AC_SRC_OVER,0,BYTE(fps?220:247),0};
-    Paint(dc,w,h,fps);
-    const bool drawn=UpdateLayeredWindow(hwnd,nullptr,&dst,&size,dc,&source,0,&blend,ULW_ALPHA)!=FALSE;
-    const auto error=GetLastError();
-    SelectObject(dc,old);DeleteObject(image);DeleteDC(dc);
-    if(!drawn){SetLastError(error);return false;}
-    return SetWindowPos(hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW)&&IsWindowVisible(hwnd);
-  }
-  void UpdateFPS(POINT origin,uint64_t now)noexcept{
-    if(!open_&&!always_){Hide(counter_);rate_={};return;}
+  void UpdateFPS(overlay::Frame& frame,uint64_t now) noexcept {
+    if(renderer_!=12||(!open_&&!always_)){fpsImage_.reset();rate_={};return;}
     if(frame_&&(!rate_.start||now-rate_.start>=500)){
-      uint32_t frame=0;
-      if(ReadProcessMemory(GetCurrentProcess(),frame_,&frame,sizeof frame,nullptr))rate_.Sample(now,frame);
+      uint32_t value{};
+      if(ReadProcessMemory(GetCurrentProcess(),frame_,&value,sizeof value,nullptr))rate_.Sample(now,value);
       else rate_={};
     }
     const int w=D(110),h=D(32);
+    if(!fpsImage_||fpsImage_->w!=w||painted_!=rate_.fps){
+      fpsImage_=Raster(w,h,true);painted_=rate_.fps;
+    }
     constexpr int col[]={0,1,2,2,2,1,0,0},row[]={0,0,0,1,2,2,2,1};
-    const int px=origin.x+8+col[position_]*(client_w_-w-16)/2;
-    const int py=origin.y+8+row[position_]*(client_h_-h-16)/2;
-    RECT rect{};
-    if(counter_&&painted_==rate_.fps&&GetWindowRect(counter_,&rect)&&rect.left==px&&rect.top==py&&rect.right-px==w)return;
-    if(Show(counter_,px,py,w,h,true))painted_=rate_.fps;
-    else{Hide(counter_);retry_=now+500;}
+    frame.layers[0]={fpsImage_,8+col[position_]*(client_w_-w-16)/2,8+row[position_]*(client_h_-h-16)/2};
   }
  public:
   Bl3Panel(FILE* log,const std::wstring& ini,const uint32_t* frame):log_(log),ini_(ini),frame_(frame){
@@ -467,7 +451,7 @@ class Bl3Panel {
       keys_[i]=vk;
     }
   }
-  ~Bl3Panel(){Suspend();if(module_)UnregisterClassW(name_,module_);}
+  ~Bl3Panel(){Suspend();}
   int TakeChoice()noexcept{return std::exchange(choice_,-1);}
   void Adapter(const wchar_t* name,LUID id={}){
     if(adapter_id_.HighPart!=id.HighPart||adapter_id_.LowPart!=id.LowPart||adapter_!=name){
@@ -481,6 +465,7 @@ class Bl3Panel {
     spinner_=frame;
     preparing_full_=full;
   }
+  void Deferred(bool value) noexcept {deferred_=value;dirty_=true;}
   void Support(bool ready,bool pending){
     if(ngx_ready_!=ready||fsr_pending_!=pending)dirty_=true;
     ngx_ready_=ready;fsr_pending_=pending;
@@ -488,6 +473,12 @@ class Bl3Panel {
   void AutoProvider(const char* version){
     auto_fsr_=!version?0u:!strcmp(version,"4.1.2")?4u:!strcmp(version,"3.1.6")?3u:0u;
     fsr_pending_=false;dirty_=true;
+  }
+  void MovieSuspend()noexcept{Suspend();announced_=false;}
+  void Renderer(unsigned api)noexcept{
+    if(renderer_==api)return;
+    Suspend();open_=false;pending_=Action::none;up_.fill(false);
+    renderer_=api;announced_=false;
   }
   bool SavedEnabled()const noexcept{return Read(L"Upscaling",L"Enabled",0)==1;}
   void SaveEnabled(bool enabled)noexcept{Save(L"Upscaling",L"Enabled",enabled?1:0);}
@@ -508,32 +499,31 @@ class Bl3Panel {
   bool Int8()const noexcept{return fsr_>=2;}
   unsigned Engine()const noexcept{return fsr_;}
   unsigned Mode()const noexcept{return mode_;}
-  void WaitInput()const noexcept{
-    if(open_&&window_)MsgWaitForMultipleObjectsEx(0,nullptr,10,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
-    else Sleep(10);
-  }
+  void WaitInput()const noexcept{Sleep(10);}
   void Toast()noexcept{toast_end_=GetTickCount64()+2700;dirty_=true;}
   void Suspend()noexcept{
-    FinishDrag();Hide(window_);Hide(counter_);rate_={};toast_end_=0;menu_=-1;capture_=-1;dirty_=true;
+    FinishDrag();overlay::Hide();panelImage_.reset();fpsImage_.reset();rate_={};toast_end_=0;menu_=-1;capture_=-1;dirty_=true;
   }
   static HWND Foreground() noexcept {
     const auto hwnd=GetForegroundWindow();
     DWORD pid=0;GetWindowThreadProcessId(hwnd,&pid);
     return pid==GetCurrentProcessId()&&!IsIconic(hwnd)?hwnd:nullptr;
   }
-  Action Poll(const Snapshot& s,const wchar_t* state,const wchar_t* hint,bool editable)noexcept{
+  Action Poll(const Snapshot& s,const wchar_t* state,const wchar_t* hint,bool editable,uint64_t game_render=0)noexcept{
     const auto host=Foreground();
     if(!host){
-      if(window_||counter_)Suspend();
+      Suspend();
       up_.fill(false);pending_=Action::none;return Action::none;
     }
-    editable_=editable;
+    if(renderer_==11&&!announced_){
+      RECT area{};
+      if(GetClientRect(host,&area)&&area.right>=380&&area.bottom>=420){
+        announced_=true;toast_end_=GetTickCount64()+6000;dirty_=true;
+      }
+    }
+    editable_=editable&&renderer_==12;
     if(!editable_&&(menu_==11||menu_==2||menu_==3))menu_=-1;
     const bool was_open=open_;
-    if(window_||counter_){
-      MSG msg{};
-      while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE))DispatchMessageW(&msg);
-    }
     if(capture_>=0){
       for(unsigned k=8;k<256;++k)if(Edge(k)){Bind(k);break;}
     }else if(pending_==Action::none){
@@ -541,34 +531,69 @@ class Bl3Panel {
       if(menu||insert)Change(1);
       else for(unsigned i:{0u,2u,3u,4u})if(Edge(keys_[i])){menu_=-1;Change(i);break;}
     }
-    if(open_!=was_open){FinishDrag();Hide(window_);retry_=0;}
-    const auto result=std::exchange(pending_,Action::none);
-    const auto now=GetTickCount64();
-    if(!open_&&!always_&&now>=toast_end_){if(window_||counter_)Suspend();return result;}
-    if(now<retry_)return result;
-    RECT client{};POINT origin{};
-    if(!GetClientRect(host,&client)||client.right<380||client.bottom<420||
-       !ClientToScreen(host,&origin)){Suspend();return result;}
-    client_w_=client.right;client_h_=client.bottom;
+    RECT rect{};
+    if(!GetClientRect(host,&rect)||rect.right<380||rect.bottom<420){Suspend();return Action::none;}
+    const int oldScale=dpi_;
+    const bool resized=client_w_&&(client_w_!=rect.right||client_h_!=rect.bottom);
+    if(resized)dirty_=true;
+    client_w_=rect.right;client_h_=rect.bottom;
     dpi_=(std::min)({client_w_>=3200?165:client_w_>=2200?130:100,client_h_*100/420,client_w_*100/460});
-    if(!open_&&now>=toast_end_){Hide(window_);UpdateFPS(origin,now);return result;}
+    if(resized&&oldScale!=dpi_&&w_>0&&h_>0){
+      w_=MulDiv(w_,dpi_,oldScale);h_=MulDiv(h_,dpi_,oldScale);
+      x_=y_=-1;
+    }
     if(w_<=0)w_=D(510);
     if(h_<=0)h_=D(415);
     if(x_<0||y_<0){x_=(client_w_-w_)/2;y_=(client_h_-h_)/2;}
-    if(drag_){
-      POINT cursor{};
-      if(!(GetAsyncKeyState(VK_LBUTTON)&0x8000))FinishDrag();
-      else if(GetCursorPos(&cursor)){
+    Fit();
+    overlay::Pointer pointer{};
+    if(open_){
+      pointer=overlay::ReadPointer(host,client_w_,client_h_);
+      auto cursor=pointer.pos;
+      if(drag_&&pointer.down){
         if(drag_==19){
           x_=original_.left+cursor.x-start_.x;y_=original_.top+cursor.y-start_.y;
         }else{
-          w_=original_.right+cursor.x-start_.x;h_=original_.bottom+cursor.y-start_.y;
+          w_=original_.right+cursor.x-start_.x;h_=original_.bottom+cursor.y-start_.y;dirty_=true;
         }
-      }
+        Fit();
+      }else if(drag_)FinishDrag();
+      const int mx=cursor.x-x_,my=cursor.y-y_;
+      if(mx>=0&&my>=0&&mx<w_&&my<(renderer_==12?h_:D(110))){
+        Mouse(WM_MOUSEMOVE,mx,my);
+        if(pointer.pressed&&was_open)Mouse(WM_LBUTTONDOWN,mx,my);
+      }else if(hover_!=-1){hover_=-1;dirty_=true;}
     }
-    Fit();
+    if(open_!=was_open){
+      if(open_){
+        Bl3LiveSession::Log(log_,"F9 | state=%ls mode=%u fps=%u client=%dx%d\n",
+          state,mode_,unsigned(always_),client_w_,client_h_);
+      }
+      FinishDrag();dirty_=true;
+      firstDraw_=overlay::Status().draws;awaitingDraw_=open_;checkAfter_=GetTickCount64()+2000;
+    }
+    const auto result=std::exchange(pending_,Action::none);
+    const auto now=GetTickCount64();
+    if(!open_&&(!always_||renderer_!=12)&&now>=toast_end_){Suspend();return result;}
+    overlay::Frame frame{};
+    frame.host=host;frame.width=client_w_;frame.height=client_h_;frame.menu=open_;
+    UpdateFPS(frame,now);
+    auto status=overlay::Status();
+    if(status.error!=lastError_||status.chains!=reportedChains_||
+       (awaitingDraw_&&(status.draws!=firstDraw_||now>=checkAfter_))){
+      lastError_=status.error;reportedChains_=status.chains;
+      if(status.draws!=firstDraw_){
+        awaitingDraw_=false;
+      }
+      checkAfter_=now+10000;
+      Bl3LiveSession::Log(log_,"In-game UI | chains=%u dx=%u draws=%u hr=0x%08lx\n",
+        status.chains,status.api,status.draws,static_cast<unsigned long>(status.error));
+    }
+    if(!open_&&now>=toast_end_){panelImage_.reset();overlay::Publish(std::move(frame));return result;}
     std::array<wchar_t,112> detail{};
-    if(s.width&&s.height&&s.outw&&s.outh)
+    if(unsigned(game_render)&&unsigned(game_render>>32)&&unsigned(game_render)<=32768&&(game_render>>32)<=32768)
+      swprintf_s(detail.data(),detail.size(),L"Render   %u x %u       Window   %d x %d   (no upscale)",unsigned(game_render),unsigned(game_render>>32),client_w_,client_h_);
+    else if(s.width&&s.height&&s.outw&&s.outh)
       swprintf_s(detail.data(),detail.size(),L"Render   %u x %u       Output   %u x %u",s.width,s.height,s.outw,s.outh);
     else swprintf_s(detail.data(),detail.size(),L"Render   --       Window   %d x %d",client_w_,client_h_);
     dirty_|=resolution_!=detail||wcscmp(state_,state)!=0||wcscmp(hint_,hint)!=0;
@@ -577,34 +602,18 @@ class Bl3Panel {
     dirty_|=game_preset_!=preset;
     game_preset_=preset;
     state_=state;hint_=hint;resolution_=detail;
-    const int w=open_?w_:D(380),h=open_?h_:D(34);
-    const int x=origin.x+(open_?x_:(client_w_-w)/2),y=origin.y+(open_?y_:D(50));
-    RECT rect{};
-    const bool moved=!window_||!GetWindowRect(window_,&rect)||rect.left!=x||rect.top!=y;
-    if(!window_||dirty_||moved||rect.right-rect.left!=w||rect.bottom-rect.top!=h){
-      const bool first=!window_;
-      if(!Show(window_,x,y,w,h,false)){
-        if(!failed_)Note("show-failed",int(GetLastError()));
-        failed_=true;Hide(window_);retry_=now+500;return result;
-      }
-      if(first)Note(open_?"settings":"toast",w,h);
-      dirty_=failed_=false;
-      if(counter_)painted_=-2;
+    const int w=open_?w_:D(380),h=open_?(renderer_==12?h_:D(110)):D(34);
+    if(dirty_||!panelImage_||panelImage_->w!=w||panelImage_->h!=h){
+      panelImage_=Raster(w,h,false);
+      dirty_=!panelImage_;
     }
-    UpdateFPS(origin,now);
-    // A visible HWND can still be behind BL3. Probe the actual client
-    // without moving the mouse and repair stacking only if BL3 covers it.
-    if(open_&&now>=probe_){
-      probe_=now+500;
-      POINT center{x+w/2,y+h/2};
-      auto top=WindowFromPoint(center);
-      if(top==host||IsChild(host,top)){
-        SetWindowPos(window_,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
-        top=WindowFromPoint(center);
-      }
-      const int status=top==window_?1:0;
-      if(hit_!=status){hit_=status;Note(status?"panel-front":"panel-covered",x,y);}
+    frame.menu=open_&&bool(panelImage_);
+    frame.layers[1]={panelImage_,open_?x_:(client_w_-w)/2,open_?y_:D(50)};
+    if(frame.menu&&pointer.software){
+      if(!cursorImage_)cursorImage_=Arrow();
+      frame.layers[2]={cursorImage_,pointer.pos.x,pointer.pos.y};
     }
+    overlay::Publish(std::move(frame));
     return result;
   }
 };

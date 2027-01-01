@@ -16,8 +16,43 @@ struct Bl3NoAaGraph {
   // Legacy screen percentage driver used by the game viewport. The same
   // getter has other callers (including UI), which must retain stock behavior.
   static constexpr uint32_t kFraction=0x2526000,kViewportReturn=0x247acc1;
+  // The pinned game obtains its active API name from GDynamicRHI slot 4.
+  // Read its identity, never call a game method from the panel thread.
+  template<class Read>
+  static unsigned Renderer(uintptr_t base,Read read) noexcept {
+    const auto rhi=read(base+0x6ab6358).value_or(0);
+    if(rhi<65536||rhi>=0x00007fffffffe000ULL||(rhi&7))return 0;
+    const auto table=read(rhi).value_or(0);
+    if(table==base+0x4da1250&&read(table+32)==base+0x1a30290)return 11;
+    if(table==base+0x4daa7b8&&read(table+32)==base+0x1a73370)return 12;
+    return 0;
+  }
+  // Reject auxiliary captures when tracking changes to the main view's AA.
+  static bool MainGeometry(uint64_t active,uint64_t display,uint64_t expected) noexcept {
+    const auto w=uint32_t(active),h=uint32_t(active>>32);
+    const auto dw=uint32_t(display),dh=uint32_t(display>>32);
+    if(!w||!h||dw>16384||dh>16384||w>dw||h>dh||
+       (expected&&display!=expected))return false;
+    const auto a=w*dh,b=h*dw;
+    return (a>b?a-b:b-a)<(dw>dh?dw:dh);
+  }
+  // Both the main renderer and its separate velocity pass ask this question.
+  static constexpr uint32_t kNeedsMotion=0x1e0b970;
+  template<class Read>
+  static bool MotionView(uintptr_t renderer,Read read){
+    const auto valid=[](uintptr_t p){return p>=65536&&p<0x00007fffffff0000ULL&&!(p&7);};
+    if(!valid(renderer)||uint32_t(read(renderer+0xc8).value_or(0))!=1)return false;
+    const auto v=read(renderer+0xc0).value_or(0);
+    if(!valid(v)||!valid(read(v+0x1ab0).value_or(0))||read(v+0x368)!=0||read(v+0x1aa0)!=0||
+       uint32_t(read(v+0x1a10).value_or(1))||uint8_t(read(v+0x11f4).value_or(1)))return false;
+    const auto size=read(v+0x370).value_or(0);
+    return uint32_t(size)>=320&&uint32_t(size)<=16384&&(size>>32)>=180&&(size>>32)<=16384;
+  }
   static constexpr uint32_t kRenderFrame=0x64aaa90;
   static constexpr std::array kSignatures{
+    Signature{kNeedsMotion,0x1bb,"7546b81ec0b0b3b4e6082cccc7159423ba2e9e152db49b28432ad30539178991"},
+    Signature{0x1b10073,12,"878f7d154cc0fe7a51cd0f28e2869ca851bcc7720cc206851711714e6b994e9c"},
+    Signature{0x1e06345,16,"f50930bda59345950bdd3b5ad10d0a7642a42982266fa7d4089212c80762ca43"},
     Signature{0x2526000,0x10a,"71a0db7f7dd6c7c2416aaebbdd613737e2e128814feb38177cbb86d30fb424e5"},
     Signature{0x247aca0,0x61,"1344b32bcf03bf8602301fad4e88941f51ea6d447a703eabe5860d9b4e8a4407"},
     Signature{0x2511360,0x26,"6a2a3ac62cadb9b9076c91298529da430f8ac77d1fcf61b6b2fe388875dc62d5"},
@@ -168,6 +203,22 @@ struct Bl3NoAaGraph {
     }
   };
 
+  // Cancellation and the first scene reservation must have a single winner.
+  // A callback delayed across F8 cycles cannot claim a later generation.
+  struct SceneStart {
+    std::atomic<uint64_t> state{};
+    void Begin(unsigned cycle){state.store(uint64_t(cycle)<<1);}
+    bool Claim(uint64_t ticket){
+      if(!ticket)return false;
+      const auto claimed=ticket|1ull;
+      return state.compare_exchange_strong(ticket,claimed)||ticket==claimed;
+    }
+    bool CancelEmpty(unsigned cycle){
+      auto waiting=uint64_t(cycle)<<1;
+      return state.compare_exchange_strong(waiting,0);
+    }
+  };
+
   // Render-thread FIFO. A completed RHI packet has either transferred its
   // COM inputs into a fenced evaluation or declined the work.
   struct PendingScene {
@@ -228,8 +279,8 @@ struct Bl3NoAaGraph {
   // every instance of that width-sensitive pass has run at stock size.
   template<class Read>
   static uintptr_t Output(uintptr_t base,uintptr_t execution,uintptr_t pass,
-                          uintptr_t completed,Read read,uintptr_t owner=0) {
-    if(!execution||!pass||!completed||read(execution+0x28)!=pass||
+                          uintptr_t completed,Read read,uintptr_t owner=0,uintptr_t color=0) {
+    if(!execution||!pass||(!completed&&!color)||read(execution+0x28)!=pass||
        read(execution-0x50)!=(owner?owner:pass)||uint32_t(read(execution-0x48).value_or(1)))return 0;
     const auto list=read(execution+0x30).value_or(0),size=read(execution+0x38).value_or(0);
     if(!list||list>0x7fffffffe000ULL||uint32_t(size)>128||uint32_t(size)>(size>>32))return 0;
@@ -257,7 +308,33 @@ struct Bl3NoAaGraph {
       }
       if(node==pass)++found;
     }
-    if(found!=1||compositions!=1)return 0;
+    if(found!=1)return 0;
+    // ECHO feeds scene color directly to the material. No width-sensitive
+    // compose pass may exist, even on a sibling branch. Validate the observed
+    // input-zero chain again when publishing through the in-place alias.
+    if(!completed){
+      if(compositions||!color||read(color)!=base+kInputTable||
+         read(pass)!=base+kMaterial||read(pass+16)!=color||
+         uint32_t(read(pass+24).value_or(1)))return 0;
+      uintptr_t tone=0;
+      unsigned inputs=0;
+      for(unsigned i=0;i<uint32_t(size);++i){
+        const auto node=read(list+8*i).value_or(0);
+        inputs+=node==color;
+        if(read(node)==base+0x4e27148){
+          if(tone)return 0;
+          tone=node;
+        }
+      }
+      if(inputs!=1||!tone||uint32_t(read(tone+24).value_or(1)))return 0;
+      const auto alias=read(tone+16).value_or(0);
+      if(!alias||read(alias)!=base+0x4e1bd50||read(alias+16)!=pass||
+         uint32_t(read(alias+24).value_or(1)))return 0;
+      unsigned aliases=0;
+      for(unsigned i=0;i<uint32_t(size);++i)aliases+=read(list+8*i)==alias;
+      return aliases==1?pass+0x80:0;
+    }
+    if(compositions!=1)return 0;
     if(pass==completed)return pass+0x40;
     if(read(pass)==base+kMaterial&&read(pass+0x10)==completed&&
        uint32_t(read(pass+0x18).value_or(1))==0)return pass+0x80;
@@ -272,14 +349,21 @@ struct Bl3NoAaGraph {
        edge.graph<0x10080||!uint32_t(active)||!(active>>32)||
        uint32_t(active)>uint32_t(display)||(active>>32)>(display>>32))return false;
     const auto execution=edge.graph-0x30;
-    const auto desc=Output(base,execution,pass,completed,read,owner);
+    const auto desc=Output(base,execution,pass,completed,read,owner,edge.color);
     if(!desc||read(edge.context)!=cmd||read(execution)!=edge.view||read(execution+0x40)!=cmd||
        read(execution+8)!=0||read(execution+0x10)!=active||
        read(edge.view+0x1aa8)!=active||read(edge.view+0x370)!=display||
        read(desc+0x50)!=source||read(desc+0x14)!=read(source+0x7c)||
        !uint32_t(read(desc+0x58).value_or(0))||read(output+0x7c)!=display||
        !writable(desc+0x50,8)||!writable(desc+0x14,8)||!writable(execution+0x10,16))return false;
+    const bool packed=uint32_t(read(source+0x94).value_or(0))==9;
+    if(packed&&(uint32_t(read(output+0x94).value_or(0))!=10||
+       uint32_t(read(desc+0x2c).value_or(0))!=9||!writable(desc+0x2c,4)))return false;
     assign(reinterpret_cast<uintptr_t*>(desc+0x50),output);
+    if(packed){
+      const uint32_t format=10;
+      std::memcpy(reinterpret_cast<void*>(desc+0x2c),&format,sizeof format);
+    }
     std::memcpy(reinterpret_cast<void*>(desc+0x14),&display,sizeof(display));
     auto* geometry=reinterpret_cast<uint64_t*>(execution+0x10);
     geometry[0]=display;geometry[1]=display;

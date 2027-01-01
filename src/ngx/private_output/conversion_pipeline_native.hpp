@@ -174,7 +174,8 @@ class D3D12ConversionPipeline final:public ConversionRecordBackend {
       const auto extent=i<3?backing:active;
       if(d.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||d.DepthOrArraySize!=1||d.MipLevels!=1||
          d.Width!=extent[0]||d.Height!=extent[1]||d.SampleDesc.Count!=1||
-         (d.Format!=formats[i]&&!(i==1&&d.Format==DXGI_FORMAT_R32_FLOAT))||
+         (d.Format!=formats[i]&&!(i==1&&d.Format==DXGI_FORMAT_R32_FLOAT)&&
+          !(i==0&&input_==InputLayout::scene_view&&!borrow_color&&d.Format==DXGI_FORMAT_R11G11B10_FLOAT))||
          (d.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)||
          (i>=5&&!(d.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))return false;
       for(size_t j=0;j<i;++j)if(r[i]==r[j])return false;
@@ -239,7 +240,7 @@ class D3D12ConversionPipeline final:public ConversionRecordBackend {
       device_->CreateUnorderedAccessView(resource,nullptr,&desc,cpu);next();return true;
     };
 
-    if(!texture_srv(resources[0],DXGI_FORMAT_R16G16B16A16_FLOAT,0)||
+    if(!texture_srv(resources[0],resources[0]?resources[0]->GetDesc().Format:DXGI_FORMAT_UNKNOWN,0)||
        !texture_srv(resources[1],resources[1]->GetDesc().Format==DXGI_FORMAT_R32_FLOAT?
          DXGI_FORMAT_R32_FLOAT:DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,0)||
        !texture_srv(resources[2],DXGI_FORMAT_R16G16B16A16_UNORM,0)||

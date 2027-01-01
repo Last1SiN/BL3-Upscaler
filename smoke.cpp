@@ -7,11 +7,103 @@
 #include <wrl/client.h>
 #include <cstdio>
 #include "bl3_panel.hpp"
+#include "bl3_scene_frame.hpp"
+#include "bl3_no_aa_graph.hpp"
 namespace fs=std::filesystem;
 static HMODULE image;
 #define __ImageBase (*reinterpret_cast<IMAGE_DOS_HEADER*>(image))
 #include "bl3_embedded_runtime.hpp"
 
+namespace bl3::ngx {
+struct PanelSmoke {
+  static bool Test(const std::wstring& ini){
+    constexpr uint64_t hd=(720ull<<32)|1280,full=(1080ull<<32)|1920;
+    static_assert(Bl3LiveSession::Allocation(hd,full)==full);
+    static_assert(Bl3LiveSession::Allocation(full,hd)==full);
+    static_assert(Bl3LiveSession::Allocation(0,full)==0);
+    static_assert(Bl3LiveSession::Matches(2,hd,full));
+    constexpr auto wide=(1440ull<<32)|3440,quality=(960ull<<32)|2293;
+    static_assert(Bl3LiveSession::Matches(2,quality,wide)&&Bl3LiveSession::Matches(2,quality+1,wide));
+    static_assert(!Bl3LiveSession::Matches(2,quality+2,wide)&&!Bl3LiveSession::Matches(1,wide-1,wide));
+    Bl3SceneFrame scene{};
+    scene.display={3440,1440};scene.active={2293,960};
+    if(!scene.Upscaling()||!scene.Supersampling())return false;
+    scene.active={2300,960};if(scene.Supersampling())return false;
+    Bl3NoAaGraph::SceneStart start;
+    start.Begin(1);
+    const auto stale=start.state.load();
+    if(!start.CancelEmpty(1)||start.Claim(stale))return false;
+    start.Begin(2);
+    const auto next=start.state.load();
+    if(start.Claim(stale)||!start.Claim(next)||start.CancelEmpty(2)||
+       !start.Claim(start.state.load()))return false;
+    Bl3Panel p(nullptr,ini,nullptr);
+    constexpr uintptr_t base=0x140000000,object=0x12340000;
+    uintptr_t table=0,getter=0;
+    auto read=[&](uintptr_t address)->std::optional<uintptr_t>{
+      if(address==base+0x6ab6358)return object;
+      if(address==object)return table;
+      if(address==table+32)return getter;
+      return {};
+    };
+    if(Bl3NoAaGraph::Renderer(base,read)!=0)return false;
+    table=base+0x4da1250;getter=base+0x1a30290;
+    if(Bl3NoAaGraph::Renderer(base,read)!=11)return false;
+    table=base+0x4daa7b8;
+    if(Bl3NoAaGraph::Renderer(base,read)!=0)return false;
+    getter=base+0x1a73370;
+    if(Bl3NoAaGraph::Renderer(base,read)!=12)return false;
+    constexpr auto aux=(270ull<<32)|345;
+    if(!Bl3NoAaGraph::MainGeometry(hd,full,full)||!Bl3NoAaGraph::MainGeometry(quality,wide,wide)||
+        Bl3NoAaGraph::MainGeometry(aux,full,full)||Bl3NoAaGraph::MainGeometry(aux,aux,full)||
+        Bl3NoAaGraph::MainGeometry(0,full,full))return false;
+    constexpr uintptr_t viewPtr=0x45678000;
+    unsigned views=1,aa=0,capture=0;
+    uintptr_t state=0x50000000;
+    auto motion=[&](uintptr_t address)->std::optional<uintptr_t>{
+      if(address==object+0xc0)return viewPtr;
+      if(address==object+0xc8)return views;
+      if(address==viewPtr+0x1ab0)return state;
+      if(address==viewPtr+0x1a10)return aa;
+      if(address==viewPtr+0x11f4)return capture;
+      if(address==viewPtr+0x370)return full;
+      if(address==viewPtr+0x1aa0||address==viewPtr+0x368)return 0;
+      return {};
+    };
+    if(!Bl3NoAaGraph::MotionView(object,motion))return false;
+    views=2;if(Bl3NoAaGraph::MotionView(object,motion))return false;
+    views=1;aa=2;if(Bl3NoAaGraph::MotionView(object,motion))return false;
+    aa=0;capture=1;if(Bl3NoAaGraph::MotionView(object,motion))return false;
+    capture=0;state=0;if(Bl3NoAaGraph::MotionView(object,motion))return false;
+    for(unsigned api:{11u,12u}){
+      p.Renderer(api);
+      p.Change(1);
+      if(!p.open_)return false;
+      for(int width:{380,1280,1920,2560,3440,3840}){
+        p.client_w_=width;p.client_h_=width==3440?1440:(std::max)(420,width*9/16);
+        p.dpi_=(std::min)({width>=3200?165:width>=2200?130:100,width*100/460,p.client_h_*100/420});
+        p.w_=p.D(510);p.h_=p.D(415);p.Fit();
+        for(int tab:{0,1,2}){
+          p.tab_=tab;
+          auto bmp=p.Raster(p.w_,api==12?p.h_:p.D(110),false);
+          if(!bmp||bmp->bgra.size()!=size_t(bmp->w)*bmp->h||bmp->bgra[0]!=0xff3563a0u)return false;
+        }
+        auto counter=p.Raster(p.D(110),p.D(32),true);
+        if(!counter||counter->bgra[0]!=0xe8202022u)return false;
+      }
+      p.Mouse(WM_LBUTTONDOWN,p.w_-6,8);
+      if(p.open_)return false;
+    }
+    p.tab_=0;p.editable_=true;p.Change(1);
+    p.Mouse(WM_LBUTTONDOWN,p.D(300),p.D(155));
+    if(p.menu_!=2)return false;
+    p.Mouse(WM_LBUTTONDOWN,p.D(300),p.D(174+3*27+10));
+    if(p.mode_!=3||p.pending_!=Bl3Panel::Action::mode)return false;
+    p.Change(1);p.Change(0);
+    return !p.open_&&p.pending_==Bl3Panel::Action::toggle;
+  }
+};
+}
 int wmain(){
   if(GetModuleHandleW(L"d3d12.dll"))return 9;
   BYTE test[20]{},ref[20]{};
@@ -76,6 +168,11 @@ int wmain(){
        GetPrivateProfileIntW(L"Overlay",L"TabHeight",0,ini.c_str())!=0)return 18;
     panel.SaveEnabled(!expected);
   }
+  if(!bl3::ngx::PanelSmoke::Test(ini))return 19;
+  auto log=bl3::ngx::Bl3LiveSession::OpenLog(dir);
+  if(!log)return 20;
+  std::fclose(log);
+  fs::remove(dir/"BL3Upscaler.log");
   fs::remove(ini);
   fs::remove(path);
   fs::remove(dir/"amd_fidelityfx_upscaler_dx12.dll");

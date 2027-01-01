@@ -70,78 +70,16 @@ bool HashMatches(BCRYPT_ALG_HANDLE alg,unsigned char* data,uint32_t size,std::st
   return BCryptHash(alg,nullptr,0,data,size,hash.data(),ULONG(hash.size()))>=0&&DigestMatches(hash,expected);
 }
 
+constexpr uint32_t extent_rva=0x1cdfe80,extent_size=0x317;
+constexpr std::string_view extent_hash="b07b3b90c8b15051cf7cf6f2353ec0cf2714eb0f6262aa6b01d4aa4ae8295e09";
 bool MatchesImage(BCRYPT_ALG_HANDLE alg,uintptr_t site,uint32_t size,std::string_view expected) noexcept {
   std::array<unsigned char,1024> bytes;
+  static_assert(extent_size<=bytes.size());
   return size&&size<=bytes.size()&&ReadImage(site,bytes.data(),size)&&HashMatches(alg,bytes.data(),size,expected);
 }
 
 using PacketCall=void (*)(uintptr_t,uintptr_t,uintptr_t);
-using ExecuteCall=void (STDMETHODCALLTYPE *)(ID3D12CommandQueue*,UINT,ID3D12CommandList* const*);
-std::atomic<ExecuteCall> execute_original=nullptr;
-struct AsyncSubmission {
-  EngineEvaluation* eval=nullptr;
-  ID3D12CommandQueue* queue=nullptr;
-  uintptr_t successor=0;
-};
-thread_local AsyncSubmission async_submission;
-bool ReplaceSlot(uintptr_t location,void* expected,void* replacement) noexcept {
-  auto* slot=reinterpret_cast<void* volatile*>(location);
-  auto* address=const_cast<void**>(slot);
-  DWORD previous=0;
-  if(!VirtualProtect(address,sizeof(void*),PAGE_READWRITE,&previous))return false;
-  const bool changed=InterlockedCompareExchangePointer(slot,replacement,expected)==expected;
-  DWORD ignored=0;
-  const bool restored=VirtualProtect(address,sizeof(void*),previous,&ignored)!=0;
-  if(!restored) {
-    if(changed)InterlockedCompareExchangePointer(slot,expected,replacement);
-    VirtualProtect(address,sizeof(void*),previous,&ignored);
-  }
-  return changed&&restored;
-}
-
-std::atomic<unsigned> live_windows{};
-struct WindowHook {
-  uintptr_t slot=0;
-  void* original=nullptr;
-  void* hook=nullptr;
-  IUnknown* keep=nullptr;
-  bool Bind(uintptr_t location,void* expected,void* replacement,IUnknown* object) noexcept {
-    if(slot)return slot==location&&original==expected&&hook==replacement&&
-      ReadWord(slot)==reinterpret_cast<uintptr_t>(hook);
-    if(!location||!expected||expected==replacement||!ReplaceSlot(location,expected,replacement))return false;
-    slot=location;original=expected;hook=replacement;keep=object;
-    if(keep)keep->AddRef();
-    ++live_windows;
-    return true;
-  }
-  bool Restore() noexcept {
-    if(!slot)return true;
-    if(!ReplaceSlot(slot,hook,original))return false;
-    auto* held=keep;
-    *this={};
-    --live_windows;
-    if(held)held->Release();
-    return true;
-  }
-};
-thread_local WindowHook execute_window;
-void STDMETHODCALLTYPE Execute(ID3D12CommandQueue* queue,UINT count,ID3D12CommandList* const* lists) noexcept {
-  const auto native=execute_original.load(std::memory_order_acquire);
-  // Insert the upscaler once, immediately before its consumer.
-  if(async_submission.eval&&async_submission.queue==queue&&lists&&count&&count<=256) {
-    auto* eval=async_submission.eval;
-    const auto succ=async_submission.successor;
-    const auto target=reinterpret_cast<ID3D12CommandList*>(succ);
-    const auto pos=std::find(lists,lists+count,target);
-    async_submission={};
-    if(pos!=lists+count&&std::find(pos+1,lists+count,target)==lists+count&&
-       eval->SubmitPacket(queue,{lists,count},size_t(pos-lists),
-       [&](ID3D12CommandQueue* q,UINT n,ID3D12CommandList* const* b){native(q,n,b);}))return;
-    // Successor absent or insertion refused: forward the batch unchanged; the
-    // seeded fallback frame stays visible and the run fails closed at retire.
-  }
-  native(queue,count,lists);
-}
+std::atomic<bool> movie_observed{};
 
 namespace fs=std::filesystem;
 extern "C" IMAGE_DOS_HEADER __ImageBase;
@@ -190,6 +128,8 @@ extern "C" {
 using Graph=Bl3NoAaGraph;
 constexpr bool async_scene=true;
 Graph::PendingScene outstanding;
+Graph::SceneStart scene_start;
+std::atomic<bool> native_aa_seen{};
 std::atomic<unsigned> skipped_markers{};
 std::array<unsigned,5> skipped_stage{};
 std::atomic<unsigned> retained{},released_refs{},backpressure{},in_place_frames{},in_place_returns{};
@@ -203,6 +143,17 @@ std::atomic<Init> init{};
 std::atomic<Process> compose_process{},material_process{},tone_main{},tone_alt{},alias_a{},alias_b{};
 std::atomic<bool> armed{};
 uintptr_t image_base{};
+// Read the same playback state as the pinned MoviePlayer IsMovieCurrentlyPlaying
+// implementation. The object owns an interface at +0x10. Never follow or
+// modify the synchronization object itself, which can disappear at movie end.
+bool movie_layout{};
+bool PlayingMovie() noexcept {
+  if(!movie_layout)return false;
+  const auto player=ReadWord(image_base+0x6acc600).value_or(0);
+  return player>=65536&&player<0x00007fffffffe000ULL&&
+    ReadWord(player+0x10)==image_base+0x4f652e0&&
+    ReadWord(player+0xa0).value_or(0)!=0;
+}
 struct Row {
   uint64_t aa{},origin{},end{},jitter{},projection{},state{};
   std::array<uint64_t,3> extent{},metadata{};
@@ -223,6 +174,8 @@ struct Row {
   uintptr_t composed{},desc{},candidate_table{},source_extent{},color_ref{};
   uintptr_t pending_alias{},scene_owner{},scene_pool{};
   unsigned boundary{};
+  uintptr_t tone_chain[10]{},blocked_pass{};
+  unsigned scene_format{};
   bool sample_ok{};
   uintptr_t velocity_pool{},depth_ref{},motion_ref{};
 };
@@ -273,7 +226,17 @@ private_output::AdapterPolicy Identify(ID3D12Device* device,FILE* out,Bl3Panel* 
   D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
   const unsigned shader=SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL,&sm,sizeof sm))?
     unsigned(sm.HighestShaderModel):0;
-  if(ui)ui->Adapter(desc.Description,desc.AdapterLuid);
+  if(ui){
+    ui->Adapter(desc.Description,desc.AdapterLuid);
+    LARGE_INTEGER driver{};
+    const auto hr=adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice),&driver);
+    if(SUCCEEDED(hr))
+      Bl3LiveSession::Log(out,"DXGI driver=%u.%u.%u.%u VRAM=%llu MiB\n",
+        unsigned(HIWORD(driver.HighPart)),unsigned(LOWORD(driver.HighPart)),
+        unsigned(HIWORD(driver.LowPart)),unsigned(LOWORD(driver.LowPart)),
+        static_cast<unsigned long long>(desc.DedicatedVideoMemory>>20));
+    else Bl3LiveSession::Log(out,"DXGI driver query hr=0x%08lx\n",static_cast<unsigned long>(hr));
+  }
   auto policy=private_output::AdapterPolicy::Detect(desc.VendorId,desc.Description,shader,desc.DeviceId);
   Bl3LiveSession::Log(out,"adapter=%04x:%04x sm66=%u legacy=%u int8=%u name=%ls\n",desc.VendorId,desc.DeviceId,
     unsigned(shader>=0x66),unsigned(policy.legacy_rtx),unsigned(policy.allow_int8),desc.Description);
@@ -358,7 +321,8 @@ Bl3SceneFrame::Shift SceneShift(unsigned index,uint64_t active,uint64_t display)
   const Bl3SceneFrame::Size size{uint32_t(active),uint32_t(active>>32)};
   return fsr_active?Bl3SceneFrame::FsrSample(index,size,uint32_t(display)):Bl3SceneFrame::Sample(index,size);
 }
-unsigned warm_base{};
+std::atomic<bool> stock_scene{};
+std::atomic<unsigned> stock_reads{},viewport_stalls{};
 using FractionGetter=float(*)();
 std::atomic<FractionGetter> fraction_original{};
 std::atomic<unsigned> requested_mode{},fraction_hits{};
@@ -367,9 +331,45 @@ float ViewportFraction() {
   const auto stock=fraction_original.load()();
   const bool selected=armed.load()&&reinterpret_cast<uintptr_t>(_ReturnAddress())==image_base+Graph::kViewportReturn&&
     route_ready.load();
+  if(selected&&PlayingMovie())return stock;
+  // Other views can query the viewport without building the world.
+  static thread_local unsigned last_build=0,repeat=0;
+  if(selected){
+    const auto frame=cursor.load(std::memory_order_relaxed);
+    repeat=last_build==frame?(std::min)(repeat+1,4u):0;
+    last_build=frame;
+  }
+  // Latch the pause until the render thread has validated a new graph.
+  if(selected&&repeat>=4&&!stock_scene.exchange(true))++viewport_stalls;
+  if(selected&&stock_scene.load()){
+    ++stock_reads;
+    return stock;
+  }
   if(selected)++fraction_hits;
   return Bl3LiveSession::Fraction(stock,requested_mode.load(),selected);
 }
+// Keep the main viewport allocation large enough for the native loading
+// capture. Shrinking it with the DLSS view rectangle forces a reallocation
+// during the first Vault capture and invalidates the cached scene renderer.
+// UE quantizes this size in the caller, independently of the active view.
+using ExtentFn=uintptr_t(*)(uintptr_t,uintptr_t,uintptr_t);
+std::atomic<ExtentFn> extent_original{};
+uintptr_t OnSceneExtent(uintptr_t targets,uintptr_t out,uintptr_t family){
+  const auto result=extent_original.load()(targets,out,family);
+  // The scene manager is shared by the world and auxiliary views. A
+  // per-view guard lets a secondary capture shrink the same allocation on
+  // each frame. Keep the floor on this manager only, never on a private one.
+  if(result!=out||!out||!armed.load()||!route_ready.load()||
+     reinterpret_cast<uintptr_t>(_ReturnAddress())!=image_base+0x1cda62d||
+     targets!=image_base+0x6a61f30)return result;
+  const auto display=observed_display.load();
+  if(!display||requested_mode.load()<=1)return result;
+  const auto size=Word(out);
+  const auto allocation=Bl3LiveSession::Allocation(size,display);
+  if(allocation!=size)std::memcpy(reinterpret_cast<void*>(out),&allocation,sizeof allocation);
+  return result;
+}
+
 // Marker generations never restart. The render thread tracks the last
 // empty poll too, so no old RHI callback can enter a fresh stream.
 unsigned cycle_base{};
@@ -388,6 +388,7 @@ struct PrivateRun {
   bool reset_after_recovery{};
   uint32_t previous{};
   uintptr_t view_state{};
+  bool direct_input{};
   bool blocked{},closed{};
   bool Poll(bool drain) {
     while(pending) {
@@ -401,7 +402,7 @@ struct PrivateRun {
     if(recovery&&recovery->Complete()){++retired;recovery.reset();}
     if(!closed&&!pending&&!blocked&&!recovery&&drain) {
       for(auto& owner:owners)if(owner&&!owner->Retire()){blocked=true;return false;}
-      if(!stream.Close()||async_submission.eval||!execute_window.Restore()){blocked=true;return false;}
+      if(!stream.Close()){blocked=true;return false;}
       for(auto& owner:owners)owner.reset();
       closed=true;
     }
@@ -435,6 +436,7 @@ struct Sampling {
   unsigned next{},pending{};
 };
 thread_local Sampling sampling;
+std::atomic<unsigned> suspended_views{},early_drains{};
 std::atomic<unsigned> shifted{},projection_refused{},unmatched{};
 // Diagnostic snapshot of the first sampling rejection (written once, read by the report).
 uint64_t sampling_fail_jitter{},sampling_fail_projection{};
@@ -443,7 +445,7 @@ unsigned sampling_fail_decoded{},sampling_fail_index{};
 float sampling_fail_exp_px[2]{},sampling_fail_exp_clip[2]{},sampling_fail_frm[2]{};
 extern "C" void Bl3ApplyProjection(uintptr_t view,uintptr_t matrices,uintptr_t state) noexcept {
   auto& s=sampling;
-  if(!armed.load()||!state||state!=s.state||s.pending||matrices!=view+0x390||
+  if(!armed.load()||stock_scene.load()||!state||state!=s.state||s.pending||matrices!=view+0x390||PlayingMovie()||
      failed.load()||cursor.load()>=UINT32_MAX-1024||sampling_done.load())return;
   if(Word(view+0x1ab0)!=state||uint32_t(Word(view+0x1a10))||Word(view+0x1aa0)||
      Word(view+0x368)||Word(view+0x1aa8)!=s.active||Word(view+0x370)!=s.display||
@@ -516,7 +518,8 @@ void RunPrivate(Recording& r,const Row& row,uintptr_t c) noexcept {
   };
   // The engine spatial draw already precedes this packet. A refusal
   // leaves the same-frame seed in place. Never overwrite after submission.
-  const bool reset=run.reset_after_recovery||data.frame.cut||!run.submitted||run.previous+1u!=data.frame.number||row.state!=run.view_state;
+  const bool direct=!row.composed;
+  const bool reset=direct!=run.direct_input||run.reset_after_recovery||data.frame.cut||!run.submitted||run.previous+1u!=data.frame.number||row.state!=run.view_state;
   r.entered_prepare=true;
   if(!owner||!owner->PrepareAfterDrain(queue,r.inputs,data,shader,cache_path.c_str(),feature_path.c_str(),
       reset,r.states,true,false)){
@@ -526,38 +529,20 @@ void RunPrivate(Recording& r,const Row& row,uintptr_t c) noexcept {
   r.step=5;
   if(!owner->BindSceneOutput(reinterpret_cast<ID3D12Resource*>(r.destination),
       D3D12_RESOURCE_STATES(r.destination_state))){run.blocked=true;return;}
-  // Arm the engine's ExecuteCommandLists vtable once, then seal the NGX list
-  // for batch insertion into the engine's own submit instead of a separate
-  // Execute+Signal. The scene marker already precedes the engine submit.
-  {
-    const auto native_queue=reinterpret_cast<uintptr_t>(queue);
-    const auto table=ReadWord(native_queue).value_or(0);
-    if(!table||table>UINTPTR_MAX-0x50){run.blocked=true;return;}
-    const auto slot=table+0x50;
-    auto execute=reinterpret_cast<void*>(ReadWord(slot).value_or(0));
-    auto* hook=reinterpret_cast<void*>(&Execute);
-    if(execute==hook&&execute_window.slot==slot)execute=execute_window.original;
-    if(execute&&execute!=hook) {
-      const auto desired=reinterpret_cast<ExecuteCall>(execute);
-      ExecuteCall published=nullptr;
-      if(!execute_original.compare_exchange_strong(published,desired,std::memory_order_acq_rel)&&published!=desired){
-        run.blocked=true;return;
-      }
-      if(!execute_window.Bind(slot,execute,hook,queue)){run.blocked=true;return;}
-    }
+  // Drain verified that previous scene work was submitted and the next
+  // engine list is empty. Submit on the same queue before returning to RHI.
+  // Never replay recovery after ExecuteCommandLists, even if Signal failed.
+  if(!owner->SubmitPrivate(queue,reinterpret_cast<ID3D12CommandList*>(pos->successor))){
+    if constexpr(async_scene){if(!row.seeded&&!owner->Executed())recover();}
+    run.blocked=true;
+    return;
   }
-  if(!owner->RecordPacket(reinterpret_cast<ID3D12CommandList*>(pos->successor))){
-    if constexpr(async_scene){if(!row.seeded)recover();}
-    run.blocked=true;return;
-  }
-  async_submission.eval=owner.get();
-  async_submission.queue=queue;
-  async_submission.successor=pos->successor;
   r.step=6;
   run.reset_after_recovery=false;
   ++run.pending;++run.submitted;
   run.previous=data.frame.number;
   run.view_state=row.state;
+  run.direct_input=direct;
   if(owner->ResetRequested())++run.resets;
 }
 void ObserveRecording(uintptr_t packet,uintptr_t stream,uintptr_t) noexcept;
@@ -619,6 +604,22 @@ void ReleaseSceneRefs(Row& row){
   for(auto* ref:{&row.color_ref,&row.depth_ref,&row.motion_ref})
     if(*ref)pool_layout->StockPoolMethods().assign(ref,0);
 }
+void CollectCompletedScenes(){
+  if constexpr(async_scene){
+    outstanding.Collect([](unsigned i){return recordings[i].phase.load(std::memory_order_acquire)==3;},
+      [](unsigned i){
+        // Phase 3 was acquired above. Count only known pre-prepare exits,
+        // never a recorded, rejected or unfinished GPU submission.
+        const auto& rec=recordings[i];
+        if(rec.destination&&!rec.entered_prepare&&rec.step<skipped_stage.size()){
+          ++skipped_stage[rec.step];
+          ++skipped_markers;
+        }
+        ReleaseSceneRefs(slots[i].row);++released_refs;
+      });
+  }
+}
+
 // Discovery runs only during startup. The controller disables this one
 // existing hook after capture, on activation, or on timeout. No game resource
 // survives the callback except a reference to its owning device.
@@ -626,6 +627,7 @@ struct StartupView {
   std::atomic<bool> requested{};
   std::atomic<ID3D12Device*> device{};
   std::atomic_flag reading{};
+  std::atomic<unsigned> views{},missing_motion{};
   Row scratch{};
   uint64_t active{},display{};
   void Capture(uintptr_t view,uintptr_t velocity){
@@ -633,12 +635,16 @@ struct StartupView {
     if(requested.load()&&view>=65536&&view<0x00007fffffff0000ULL&&
        !Word(view+0x368)&&!Word(view+0x1aa0)&&Bl3SceneQueue::Pointer(Word(view+0x1ab0))){
       const auto pool=velocity?Word(velocity):0;
+      ++views;
+      if(!pool)++missing_motion;
       const auto input=Word(view+0x1aa8),output=Word(view+0x370);
       auto extent=[](uint64_t size){
         return uint32_t(size)>=320&&uint32_t(size)<=16384&&(size>>32)>=180&&(size>>32)<=16384;
       };
-      if(extent(input)&&extent(output)&&uint32_t(input)<=uint32_t(output)&&(input>>32)<=(output>>32)){
-        scratch.bound=0;
+      if(extent(input)&&extent(output)&&Graph::MainGeometry(input,output,0)){
+        const auto aa=uint32_t(Word(view+0x1a10));
+        if(aa<=3)native_aa_seen.store(aa!=0);
+        scratch.valid=scratch.texture_mask=scratch.object_mask=scratch.bound=0;
         Texture(scratch,2,pool);
         if(scratch.bound==4&&uint32_t(scratch.extent[2])>=uint32_t(input)&&
            (scratch.extent[2]>>32)>=(input>>32)){
@@ -655,7 +661,40 @@ struct StartupView {
   }
 };
 StartupView startup_view;
+using MotionQuery=bool(*)(uintptr_t);
+std::atomic<MotionQuery> motion_query{};
+std::atomic<unsigned> motion_requests{},scene_dxgi{};
+bool NeedsSceneMotion(uintptr_t renderer){
+  if(motion_query.load()(renderer))return true;
+  if((!armed.load()&&!startup_view.requested.load())||PlayingMovie())return false;
+  const auto caller=reinterpret_cast<uintptr_t>(_ReturnAddress())-image_base;
+  if((caller!=0x1b1007b&&caller!=0x1e0634d)||!uint8_t(Word(image_base+0x64ca400))||
+     !Graph::MotionView(renderer,ReadWord))return false;
+  ++motion_requests;
+  return true;
+}
+// Only the render owner writes these measurements. Pass values to the
+// controller by copy, never retain graph pointers after the build.
+struct StockView {
+  unsigned token{},init{},valid{},bound{},boundary{},format{};
+  bool decoded{},state{},compose{},depth{},motion{};
+  uint64_t active{},display{},extent{},candidate{},blocked{},chain[10]{};
+};
+std::atomic_flag view_lock{};
+StockView stock_view{};
+unsigned missed_builds{};
+void ObserveStockView(const Row& r,unsigned token){
+  if(view_lock.test_and_set(std::memory_order_acquire))return;
+  stock_view={token,r.initialized,r.valid,r.bound,r.boundary,r.scene_format,
+    r.decoded,!!r.state,!!r.composed,!!r.depth_ref,!!r.motion_ref,
+    r.end,r.unscaled,r.source_extent,r.candidate_table,r.blocked_pass};
+  for(unsigned i=0;i<10;++i)stock_view.chain[i]=r.tone_chain[i];
+  view_lock.clear(std::memory_order_release);
+}
 uintptr_t OnBuild(uintptr_t self,uintptr_t cmd,uintptr_t view,uintptr_t velocity,uintptr_t renderer) {
+  const auto generation=scene_start.state.load();
+  if(!current.row&&!sampling_done.load()&&PlayingMovie())
+    return build.load()(self,cmd,view,velocity,renderer);
   if(startup_view.requested.load()&&reinterpret_cast<uintptr_t>(_ReturnAddress())==image_base+0x01b12379)
     startup_view.Capture(view,velocity);
   const auto saved=current;
@@ -665,16 +704,24 @@ uintptr_t OnBuild(uintptr_t self,uintptr_t cmd,uintptr_t view,uintptr_t velocity
   if(armed.load()&&(route_ready.load()||!scene_device.load()||sampling_done.load())&&
      reinterpret_cast<uintptr_t>(_ReturnAddress())==image_base+0x01b12379&&
      view>=65536&&view<0x00007fffffff0000ULL) {
-    // Select the main scene view before reserving a measurement slot. The main
-    // view has native AA off AND a motion-vector pool; auxiliary passes (shadow/
-    // reflection, mask=3) also have AA off but carry no velocity, so aa==0 alone
-    // is insufficient (Codex #2). Require a non-null velocity pool too.
+    // Check geometry before accepting motion. Auxiliary views can have
+    // velocity even while the main view is using native AA.
     const auto aa=uint32_t(Word(view+0x1a10));
     const auto vel=velocity?Word(velocity):0;
     DWORD owner=0;
     const DWORD tid=GetCurrentThreadId();
-    if(!aa && Bl3SceneQueue::Pointer(vel) && output_pool &&
-       (output_pool->thread.compare_exchange_strong(owner,tid)||owner==tid)) {
+    const bool mainView=!Word(view+0x368)&&!Word(view+0x1aa0)&&
+      Bl3SceneQueue::Pointer(Word(view+0x1ab0))&&
+      Graph::MainGeometry(Word(view+0x1aa8),Word(view+0x370),startup_view.display);
+    if(mainView&&aa<=3){
+      native_aa_seen.store(aa!=0);
+      if(aa&&route_ready.load())stock_scene=true;
+    }
+    // A native-AA frame can carry the empty retirement marker after a
+    // previously accepted scene. Never use its color or motion for evaluation.
+    const bool retiring=(generation&1)&&sampling_done.load()&&mainView;
+    if((retiring||(!aa&&mainView&&Bl3SceneQueue::Pointer(vel))) && output_pool &&
+       (output_pool->thread.compare_exchange_strong(owner,tid)||owner==tid)&&scene_start.Claim(generation)) {
       const auto token=cursor.fetch_add(1)+1;
       const auto n=Ticket::Index(token);
       auto& cell=slots[n];
@@ -706,26 +753,44 @@ uintptr_t OnBuild(uintptr_t self,uintptr_t cmd,uintptr_t view,uintptr_t velocity
         const auto uniform=Word(view+0x1ab8);
         if(uniform>=65536&&uniform<0x00007fffffffe000ULL)
           r.view_read=ReadImage(uniform,r.data.view.data(),r.data.view.size());
-        r.velocity_pool=vel;
-        Texture(r,2,r.velocity_pool);
+        if(!retiring){
+          r.velocity_pool=vel;
+          Texture(r,2,r.velocity_pool);
+        }
       }
     }
   }
   const auto result=build.load()(self,cmd,view,velocity,renderer);
   if(slot&&pool_layout){
     auto& r=slot->row;
+    // Inventory can replace the post-process graph while keeping the main view.
+    // Re-arm jitter only after observing a compatible unshifted scene again.
+    if(sampling.view==view&&!r.queued&&(sampling.pending||r.sample_ok)){
+      sampling.state=0;
+      sampling.pending=0;
+      stock_scene=true;
+      ++suspended_views;
+    }
+    if(!saved.row&&!sampling_done.load()){
+      if(r.queued)missed_builds=0;
+      else if(++missed_builds>=4){
+        // A changed view state can bypass the projection hook entirely.
+        // Do not continue reducing resolution on unprocessed views.
+        if(route_ready.load()&&!r.decoded&&!stock_scene.load()){
+          sampling.state=0;
+          sampling.pending=0;
+          stock_scene=true;
+        }
+        ObserveStockView(r,current.token);
+      }
+    }
     if(!async_scene||!r.queued||!r.color_ref)ReleaseSceneRefs(r);
   }
   current=saved;
   if(slot){
     slot->ready.store(true,std::memory_order_release);
-    // Give the viewport its normal discovery budget after asynchronous Init.
-    // The loading frames stay stock and consume no output lease.
-    if(!route_ready.load()&&scene_device.load())warm_base=cursor.load();
-    // If the engine chose a different screen-percentage driver, do not
-    // jitter a mismatched scene or leave an override running indefinitely.
     if(!saved.row&&!output_pool->lease&&!outstanding.count&&
-       !drain_slot&&!submitted.load()&&(sampling_done.load()||cursor.load()-warm_base>=32)){
+       !drain_slot&&!submitted.load()&&sampling_done.load()){
       no_scene=true;sampling_done=true;closed=1;output_pool->stage=4;
     }
     if(!saved.row&&output_pool->stage.load()==4){
@@ -735,6 +800,15 @@ uintptr_t OnBuild(uintptr_t self,uintptr_t cmd,uintptr_t view,uintptr_t velocity
     }
   }
   return result;
+}
+bool QueueSceneMarker(Row& r,uintptr_t cmd,uintptr_t context,uintptr_t view){
+  auto& record=recordings[current.index];
+  record.phase.store(1,std::memory_order_release);
+  slots[current.index].ticket.token.store(current.token,std::memory_order_release);
+  r.queued=Bl3TaauGraphBoundary::AppendSceneMarker(cmd,context,view,
+    reinterpret_cast<uintptr_t>(&scene_marker),current.token,ReadWord,Writable)!=0;
+  if(!r.queued){slots[current.index].ticket.token=0;record.inputs={};record.phase=0;}
+  return r.queued;
 }
 uintptr_t OnInit(uintptr_t context,uintptr_t cmd,uintptr_t graph,uintptr_t view) {
   const auto result=init.load()(context,cmd,graph,view);
@@ -746,19 +820,7 @@ uintptr_t OnInit(uintptr_t context,uintptr_t cmd,uintptr_t graph,uintptr_t view)
     DWORD unset=0;
     const auto tid=GetCurrentThreadId();
     if(!pool.thread.compare_exchange_strong(unset,tid)&&unset!=tid)return result;
-    if constexpr(async_scene){
-      outstanding.Collect([](unsigned i){return recordings[i].phase.load(std::memory_order_acquire)==3;},
-        [](unsigned i){
-          // Phase 3 was acquired above. Count only known pre-prepare exits,
-          // never a recorded, rejected or unfinished GPU submission.
-          const auto& rec=recordings[i];
-          if(rec.destination&&!rec.entered_prepare&&rec.step<skipped_stage.size()){
-            ++skipped_stage[rec.step];
-            ++skipped_markers;
-          }
-          ReleaseSceneRefs(slots[i].row);++released_refs;
-        });
-    }
+    CollectCompletedScenes();
     if(drain_slot&&recordings[*drain_slot].phase.load(std::memory_order_acquire)==3)
       drain_slot.reset();
     if(closed.load()&&!drain_slot&&!outstanding.count&&pool.lease){
@@ -766,6 +828,18 @@ uintptr_t OnInit(uintptr_t context,uintptr_t cmd,uintptr_t graph,uintptr_t view)
       pool.stage=4;
       return result;
     }
+    // An empty retirement packet needs the immediate stream, not a particular
+    // scene output. Keep all fence checks and teardown on the owning RHI thread.
+    if constexpr(async_scene){
+      if(sampling_done.load()&&pool.lease&&!closed.load()&&!drain_slot&&
+         Word(context)==image_base+Graph::kImmediate&&
+         QueueSceneMarker(r,image_base+Graph::kImmediate,context,view)){
+        drain_slot=current.index;
+        ++early_drains;
+        return result;
+      }
+    }
+    if(sampling_done.load()||r.aa)return result;
     const auto edge=Graph::SceneEdge::Capture(context,graph,view,ReadWord);
     if(!edge)return result;
     r.command_rva=cmd-image_base;
@@ -838,21 +912,27 @@ void AfterNativeScene(uintptr_t pass,uintptr_t execution,bool composition) {
   if(Bl3SceneQueue::Pointer(candidate))r.candidate_table=Word(candidate)-image_base;
   if(candidate!=(owner?owner:pass))return;
   r.boundary=2;
-  const auto desc=Graph::Output(image_base,execution,pass,r.composed,ReadWord,owner);
+  const auto desc=Graph::Output(image_base,execution,pass,r.composed,ReadWord,owner,edge->color);
   if(!desc)return;
   r.boundary=3;
   const auto source=Word(desc+0x50);
   if(!Bl3SceneQueue::Pointer(source)||Word(source)!=image_base+PoolGraph::kPooledTable)return;
   if(owner&&(source!=r.scene_pool||desc!=r.desc))return;
   r.source_extent=Word(source+0x7c);
+  r.scene_format=uint32_t(Word(source+0x94));
   if(r.source_extent!=r.extent[0]||Word(desc+0x14)!=r.source_extent||
-     uint32_t(Word(source+0x94))!=10||Word(execution+0x10)!=r.end||
+     (r.scene_format!=10&&r.scene_format!=9)||Word(execution+0x10)!=r.end||
      Word(execution+0x40)!=cmd||cmd!=image_base+Graph::kImmediate)return;
   r.boundary=4;
   r.bound&=~1u;r.valid&=~1u;
   Texture(r,0,source);
   if(r.aa||!r.state||r.bound!=7||r.native[0]==r.native[1]||
      r.native[1]==r.native[2]||r.native[0]==r.native[2])return;
+  const auto colorFormat=reinterpret_cast<ID3D12Resource*>(r.native[0])->GetDesc().Format;
+  scene_dxgi.store(unsigned(colorFormat),std::memory_order_relaxed);
+  if(colorFormat!=DXGI_FORMAT_R16G16B16A16_FLOAT&&
+     !(r.scene_format==9&&colorFormat==DXGI_FORMAT_R11G11B10_FLOAT))return;
+  r.boundary=5;
   if(!route_ready.load()){
     if(!scene_device.load()&&!sampling_done.load()&&r.decoded&&
        pool_layout->NativeTexture(Word(source+0x10),ReadWord)==r.native[0]){
@@ -867,6 +947,21 @@ void AfterNativeScene(uintptr_t pass,uintptr_t execution,bool composition) {
     return;
   }
   if(fsr_active&&!r.data.camera.Valid())r.decoded=false;
+  // Menus may build thousands of views without a compatible scene. Keep
+  // stock resolution until the game supplies a usable route again.
+  if(stock_scene.load()){
+    // The first post-load frame may be native even with a reduced-size lease.
+    // Preserve the lease dimensions, but discard the old projection binding.
+    sampling.state=0;
+    sampling.pending=0;
+    Graph::Route probe;
+    if(!sampling_done.load()&&r.decoded&&r.depth_ref&&r.motion_ref&&
+       (!pool.lease||sampling.display==r.unscaled)&&
+       probe.Plan(image_base,edge->graph,pass,desc,r.source_extent,r.unscaled,ReadWord,Writable))
+      stock_scene=false;
+    else r.blocked_pass=probe.blocked;
+    return;
+  }
   if(!sampling.state){
     observed_input=r.end;observed_display=r.unscaled;
   }
@@ -877,6 +972,11 @@ void AfterNativeScene(uintptr_t pass,uintptr_t execution,bool composition) {
   }
   if(!sampling.state&&!sampling_done.load()&&!unmatched.load()&&r.decoded&&r.data.frame.Supersampling()&&
      !r.jitter&&!r.projection&&Bl3LiveSession::Matches(requested_mode.load(),r.end,r.unscaled)) {
+    // A menu may expose scene color without a usable path to the tonemapper.
+    // Probe only on acquisition, never on a steady-state evaluation.
+    Graph::Route probe;
+    if(pool.lease&&(sampling.active!=r.end||sampling.display!=r.unscaled||
+       !probe.Plan(image_base,edge->graph,pass,desc,r.source_extent,r.unscaled,ReadWord,Writable)))return;
     sampling.state=r.state;sampling.active=r.end;sampling.display=r.unscaled;
   }
   auto& record=recordings[current.index];
@@ -958,12 +1058,8 @@ void AfterNativeScene(uintptr_t pass,uintptr_t execution,bool composition) {
       }
     }
   }
-  record.phase.store(1,std::memory_order_release);
-  slots[current.index].ticket.token.store(current.token,std::memory_order_release);
-  r.queued=Bl3TaauGraphBoundary::AppendSceneMarker(cmd,context,view,
-    reinterpret_cast<uintptr_t>(&scene_marker),current.token,ReadWord,Writable)!=0;
-  if(!r.queued){slots[current.index].ticket.token=0;record.inputs={};record.phase=0;}
-  else if constexpr(async_scene){
+  if(!QueueSceneMarker(r,cmd,context,view))return;
+  if constexpr(async_scene){
     // No dispatch or wait. The original RHI stream owns ordering.
     // The packet has no graph pointers and may finish after OnBuild.
     if(record.destination){
@@ -1042,6 +1138,23 @@ uintptr_t OnSceneRect(uintptr_t pass,uintptr_t context) {
       return result;
     }
   }
+  if constexpr(!alias){
+    if(r&&!r->queued&&missed_builds>=3&&context==r->execution&&Word(context+0x28)==pass){
+      // Trace only verified graph members while their storage is live.
+      const auto list=Word(context+0x30),sizes=Word(context+0x38);
+      auto node=pass;
+      if(Bl3SceneQueue::Pointer(list)&&uint32_t(sizes)<=128&&uint32_t(sizes)<=sizes>>32){
+        for(auto& id:r->tone_chain){
+          if(!Bl3SceneQueue::Pointer(node))break;
+          bool found=false;
+          for(unsigned i=0;i<uint32_t(sizes);++i)if(Word(list+i*8)==node){found=true;break;}
+          if(!found)break;
+          id=Word(node)-image_base;
+          node=Word(node+16);
+        }
+      }
+    }
+  }
   if(!r||!r->consumed||context!=r->execution||Word(context+0x28)!=pass||
      Word(pass)!=image_base+tables[Kind])return original(pass,context);
   const auto view=current.view;
@@ -1091,16 +1204,31 @@ bool ImageMatches(uintptr_t base) {
     [](auto a,auto n,auto hash){return MatchesImage(BCRYPT_SHA256_ALG_HANDLE,a,n,hash);});
 }
 
+// Presentation lives across F8 cycles. Only retire hooks owned by the
+// upscaler, never the DXGI factory or the active presentation path.
+std::array<void*,24> renderHooks{};
+unsigned renderHookCount{};
+bool SetRenderHooks(bool enable){
+  bool ok=true;
+  for(unsigned i=0;i<renderHookCount;++i){
+    const auto hr=enable?MH_QueueEnableHook(renderHooks[i]):MH_QueueDisableHook(renderHooks[i]);
+    if(hr!=MH_OK)ok=false;
+  }
+  return MH_ApplyQueued()==MH_OK&&ok;
+}
 template<class T> bool Prepare(uint32_t rva,T callback,std::atomic<T>& original) {
   auto target=reinterpret_cast<void*>(image_base+rva);
   void* next=nullptr;
   if(MH_CreateHook(target,reinterpret_cast<void*>(callback),&next)!=MH_OK||!next)return false;
+  if(renderHookCount>=renderHooks.size())return false;
+  renderHooks[renderHookCount++]=target;
   original.store(reinterpret_cast<T>(next));
   return MH_QueueEnableHook(target)==MH_OK;
 }
-bool Install() {
+bool Install(FILE* out) {
   const auto status=MH_Initialize();
   if((status!=MH_OK&&status!=MH_ERROR_ALREADY_INITIALIZED)||
+     MH_QueueEnableHook(reinterpret_cast<void*>(image_base+Graph::kNeedsMotion))!=MH_OK||
      !Prepare(Graph::kFraction,ViewportFraction,fraction_original)||
      (build.load()?MH_QueueEnableHook(reinterpret_cast<void*>(image_base+Graph::kBuilder))!=MH_OK:
        !Prepare(Graph::kBuilder,OnBuild,build))||
@@ -1108,9 +1236,14 @@ bool Install() {
      !Prepare(0x1c85be0,OnMaterial,material_process)||
      !Prepare(0x1c8d670,OnSceneRect<0>,tone_main)||!Prepare(0x1c8ebd0,OnSceneRect<1>,tone_alt)||
      !Prepare(0x1c54ed0,OnSceneRect<2>,alias_a)||!Prepare(0x1bb27b0,OnSceneRect<3>,alias_b))return false;
+  const bool matched=MatchesImage(BCRYPT_SHA256_ALG_HANDLE,image_base+extent_rva,extent_size,extent_hash);
+  const bool queued=matched&&Prepare(extent_rva,OnSceneExtent,extent_original);
+  Bl3LiveSession::Log(out,"scene-allocation matched=%u queued=%u\n",unsigned(matched),unsigned(queued));
   auto* site=reinterpret_cast<void*>(image_base+0x1da4c9d);
   if((MH_CreateHook(site,reinterpret_cast<void*>(&Bl3ProjectionJoin),&Bl3ProjectionOriginal)!=MH_OK||
      !Bl3ProjectionOriginal||MH_QueueEnableHook(site)!=MH_OK))return false;
+  if(renderHookCount>=renderHooks.size())return false;
+  renderHooks[renderHookCount++]=site;
   return MH_ApplyQueued()==MH_OK;
 }
 
@@ -1121,7 +1254,7 @@ Live::Snapshot Snapshot(bool detached=false) noexcept {
     submitted.load(),completed.load(),published_frames.load(),output_pool->commits.load(),
     resets.load(),retained.load(),released_refs.load(),ring_busy.load(),backpressure.load(),
     order_errors.load(),replays.load(),unmatched.load(),closed.load(),failed.load(),
-    output_pool->stage.load(),live_windows.load(),render_retired.load(),detached,skipped_markers.load()};
+    output_pool->stage.load(),render_retired.load(),detached,skipped_markers.load()};
 }
 
 std::wstring SettingsPath(const fs::path& root,FILE* log){
@@ -1229,6 +1362,30 @@ struct Controls {
   bool reopen{},refused{},cancelled{};
   ULONGLONG requested_at{};
 
+  ULONGLONG movie_start{};
+  unsigned movie_builds{},movie_sent{},movie_routed{},movie_shifts{};
+  bool Movie(FILE* out,unsigned cycle) {
+    const bool playing=PlayingMovie();
+    if(playing==movie_observed.load())return playing;
+    const auto now=GetTickCount64();
+    const auto s=Snapshot();
+    if(playing){
+      movie_start=now;movie_builds=s.builds;movie_sent=s.submitted;
+      movie_routed=s.routed;movie_shifts=s.shifted;
+      movie_observed=true;
+      if(armed.load())stock_scene=true;
+      panel.Suspend();
+      Bl3LiveSession::Log(out,"movie-start cycle=%u builds=%u submitted=%u routed=%u queue=private\n",
+        cycle,s.builds,s.submitted,s.routed);
+    }else{
+      movie_observed=false;
+      Bl3LiveSession::Log(out,"movie-end cycle=%u ms=%llu builds=%u shifted=%u submitted=%u routed=%u\n",
+        cycle,now-movie_start,s.builds-movie_builds,s.shifted-movie_shifts,s.submitted-movie_sent,
+        s.routed-movie_routed);
+    }
+    return playing;
+  }
+
   explicit Controls(const fs::path& root,FILE* log):settings(SettingsPath(root,log)),
     panel(log,settings,reinterpret_cast<const uint32_t*>(image_base+Graph::kRenderFrame)){
     wchar_t value[32]{};
@@ -1247,7 +1404,6 @@ struct Controls {
     else model=order[(unsigned(model)+1)%std::size(order)];
     const auto saved=WritePrivateProfileStringW(L"DLSS",L"Model",Name(),settings.c_str());
     Bl3LiveSession::Log(out,"model-request=%ls saved=%u\n",Name(),unsigned(saved!=0));
-    std::fflush(out);
   }
   Microsoft::WRL::ComPtr<ID3D12Device> preload_device;
   RuntimeConfig preload_config{};
@@ -1261,22 +1417,26 @@ struct Controls {
   }
   void Preload(ID3D12Device* device,const fs::path& root,FILE* out){
     warm_at=preload_at=GetTickCount64();
+    Bl3LiveSession::Log(out,"stage=adapter\n");
     const auto policy=Identify(device,out,&panel);
     panel.Hardware(policy.nvidia,policy.legacy_rtx,policy.allow_int8);
-    const bool ngx=policy.nvidia&&runtime_device->Start(device);
+    Bl3LiveSession::Log(out,"stage=ngx-init\n");
+    const bool ngx=!panel.Fsr()&&policy.nvidia&&runtime_device->Start(device);
     const bool int8=policy.allow_int8;
     preload_int8=int8;
     const auto config=WarmSize(panel.Mode(),startup_view.active,startup_view.display);
-    const bool fsr=LoadFsr(root);
+    // Avoid loading a second GPU provider on a DLSS-only launch.
+    Bl3LiveSession::Log(out,"stage=fsr-selection\n");
+    const bool fsr=panel.Fsr()&&LoadFsr(root);
     panel.Support(runtime_device->Active(),fsr);
     watch_ngx=ngx;watch_fsr=fsr;warming=FsrModel::automatic;
-    if(int8)warming=FsrModel::full_navi2; // Warm before the first menu selection.
+    if(panel.Int8()&&int8)warming=FsrModel::full_navi2;
     preload_device=device;preload_config=config;
     if(fsr)fsr_warm->Start(device,fsr_api,config,warming);
+    Bl3LiveSession::Log(out,"stage=conversion-cache\n");
     PrimeConversion(device,out);
     Bl3LiveSession::Log(out,"startup ngx=%u fsr=%u int8=%u config=%ux%u->%ux%u\n",
       unsigned(ngx),unsigned(fsr),unsigned(int8),config.width,config.height,config.output_width,config.output_height);
-    std::fflush(out);
   }
   void CheckPreload(FILE* out,bool activate){
     if(runtime_device->Failed()&&watch_ngx)panel.Hardware(false,false,preload_int8);
@@ -1287,7 +1447,6 @@ struct Controls {
     if(watch_ngx&&!runtime_device->Loading()){
       watch_ngx=false;
       Bl3LiveSession::Log(out,"startup ngx_ready=%u elapsed_ms=%llu\n",unsigned(runtime_device->Ready()),elapsed);
-      std::fflush(out);
     }
     if(watch_fsr&&!fsr_warm->Running()){
       watch_fsr=false;
@@ -1297,7 +1456,6 @@ struct Controls {
       }
       Bl3LiveSession::Log(out,"startup fsr_ready=%u model=%u elapsed_ms=%llu create_ms=%llu record_ms=%llu\n",
         unsigned(fsr_warm->Ready()),unsigned(warming),elapsed,fsr_warm->create_ms,fsr_warm->record_ms);
-      std::fflush(out);
       if(warming!=FsrModel::automatic&&!activate){
         warming=FsrModel::automatic;
         warm_at=GetTickCount64();
@@ -1309,33 +1467,71 @@ struct Controls {
   }
   bool Wait(FILE* out,const fs::path* root=nullptr) {
     // Only the first wait restores user intent. A rejected start must not loop.
-    const bool restore=root&&panel.SavedEnabled();
+    bool restore=root&&panel.SavedEnabled();
+    bool pending=false;
+    if(root&&!restore){
+      Bl3LiveSession::Log(out,"idle | UI only until first enable\n");
+      panel.Deferred(true);
+      while(!pending){
+        if(!Movie(out,0)){
+          const auto action=panel.Poll({},L"Off",Name(),true);
+          if(action==Bl3Panel::Action::toggle){pending=true;requested_at=GetTickCount64();}
+          else if(action==Bl3Panel::Action::preset)Next(out);
+        }
+        if(!pending)panel.WaitInput();
+      }
+      panel.Deferred(false);
+    }
+    auto nextCheck=GetTickCount64()+5000;
     auto* builder=reinterpret_cast<void*>(image_base+Graph::kBuilder);
-    const auto deadline=GetTickCount64()+120000;
-    if(root&&MH_Initialize()==MH_OK&&Prepare(Graph::kBuilder,OnBuild,build)&&MH_ApplyQueued()==MH_OK)
+    if(root){
+      const auto status=MH_Initialize();
+      if((status!=MH_OK&&status!=MH_ERROR_ALREADY_INITIALIZED)||
+         !Prepare(Graph::kNeedsMotion,NeedsSceneMotion,motion_query)||
+         !Prepare(Graph::kBuilder,OnBuild,build)||MH_ApplyQueued()!=MH_OK){
+        Bl3LiveSession::Log(out,"%s","startup device detection failed\n");
+        return false;
+      }
       startup_view.requested=true;
+    }
     for(;;){
-      const auto action=panel.Poll({},refused?L"OFF - mode unavailable":L"Off",Name(),true);
-      const bool activate=action==Bl3Panel::Action::toggle;
-      if(activate)requested_at=GetTickCount64();
-      if(root&&startup_view.requested.load()&&(startup_view.device.load()||activate||GetTickCount64()>=deadline)){
+      if(Movie(out,0)){panel.WaitInput();continue;}
+      // Use the device owning an actual game texture, independent of the
+      // API configured for the next launch or DLLs loaded by other overlays.
+      if(root&&startup_view.device.load()){
         startup_view.requested=false;
-        if(MH_DisableHook(builder)!=MH_OK)return false;
-        // A callback already inside Capture may still own the transfer.
+        if(MH_DisableHook(builder)!=MH_OK||
+           MH_DisableHook(reinterpret_cast<void*>(image_base+Graph::kNeedsMotion))!=MH_OK)return false;
+        Bl3LiveSession::Log(out,"startup motion requests=%u\n",motion_requests.load());
         while(startup_view.reading.test())Sleep(1);
-        if(auto* device=startup_view.device.exchange(nullptr)){
-          Preload(device,*root,out);
-          device->Release();
-        }else Bl3LiveSession::Log(out,"%s","startup deferred to activation\n");
+        auto* device=startup_view.device.exchange(nullptr);
+        Preload(device,*root,out);
+        device->Release();
+        Bl3LiveSession::Log(out,"%s","renderer=DX12 verified=1\n");
       }
+      const bool checking=root&&startup_view.requested.load();
+      if(checking&&GetTickCount64()>=nextCheck){
+        Bl3LiveSession::Log(out,"startup wait views=%u missing_motion=%u motion_requests=%u\n",
+          startup_view.views.load(),startup_view.missing_motion.load(),motion_requests.load());
+        nextCheck=GetTickCount64()+15000;
+      }
+      const auto state=checking&&(pending||restore)?(native_aa_seen.load()?L"Turn off in-game anti-aliasing":L"Waiting for DX12 scene"):refused?L"OFF - mode unavailable":L"Off";
+      const auto action=panel.Poll({},state,Name(),true);
       if(root)CheckPreload(out,false);
-      if(activate){
-        panel.SaveEnabled(true);
-        return true;
+      if(action==Bl3Panel::Action::toggle){
+        if(restore||pending){
+          if(restore)panel.SaveEnabled(false);
+          restore=pending=false;
+        }else{
+          pending=true;requested_at=GetTickCount64();
+        }
       }
-      if(restore&&!startup_view.requested.load()&&Bl3Panel::Foreground()){
-        requested_at=GetTickCount64();
-        Bl3LiveSession::Log(out,"%s","startup restore Enabled=1\n");
+      if(!checking&&(pending||restore)&&Bl3Panel::Foreground()){
+        if(pending)panel.SaveEnabled(true);
+        if(restore){
+          requested_at=GetTickCount64();
+          Bl3LiveSession::Log(out,"%s","startup restore Enabled=1\n");
+        }
         return true;
       }
       if(action==Bl3Panel::Action::preset)Next(out);
@@ -1358,7 +1554,7 @@ bool Restart() {
   // evaluations were retired by PrivateRun::Poll on the owning RHI thread.
   delete batch_run;
   batch_run=nullptr;
-  cycle_base=cursor.load();warm_base=cycle_base;
+  cycle_base=cursor.load();stock_scene=false;stock_reads=0;viewport_stalls=0;
   output_pool->stage=0;
   output_pool->commits=0;
   output_pool->native_returns=0;
@@ -1398,23 +1594,34 @@ bool Observe(FILE* out,unsigned cycle,Controls& control,const fs::path& root) {
     control.panel.WaitInput();
   }
   static bool prepared=false;
-  const bool installed=prepared?MH_EnableHook(MH_ALL_HOOKS)==MH_OK:Install();
+  Bl3LiveSession::Log(out,"activation cycle=%u stage=hooks-begin prepared=%u dx12=%u\n",
+    cycle,unsigned(prepared),unsigned(GetModuleHandleW(L"d3d12.dll")!=nullptr));
+  const bool installed=prepared?SetRenderHooks(true):Install(out);
   prepared=installed;
+  Bl3LiveSession::Log(out,"activation cycle=%u stage=hooks-end ok=%u\n",cycle,unsigned(installed));
   if(!installed){
-    MH_DisableHook(MH_ALL_HOOKS);
+    SetRenderHooks(false);
     Bl3LiveSession::Log(out,"%s","hooks-refused\n");
     return false;
   }
+  missed_builds=0;
+  scene_start.Begin(cycle);
   armed=true;
-  bool logging=true,started=false,tensor_reported=false;
+  bool started=false,tensor_reported=false,was_paused=false;
+  ULONGLONG resume_time=0,last_view_time=0;
+  StockView view{};
+  bool lastAA=false;
+  ULONGLONG nextDiagnostic=GetTickCount64()+2000;
   control.panel.Toast();
   while(!sampling_done.load()&&!failed.load()){
     control.panel.WaitInput();
     const auto now=GetTickCount64();
     const auto snapshot=Snapshot();
+    if(control.Movie(out,cycle)){resume_time=now;continue;}
     if(!route_ready.load()){
       if(auto device=scene_device.load()){
         if(!identified){
+          Bl3LiveSession::Log(out,"activation cycle=%u stage=device\n",cycle);
           device_seen=now;
           policy=Identify(device,out,&control.panel);
           PrimeConversion(device,out);
@@ -1446,7 +1653,6 @@ bool Observe(FILE* out,unsigned cycle,Controls& control,const fs::path& root) {
             warm_requested=true;
             Bl3LiveSession::Log(out,"fsr-warm start=%ux%u->%ux%u cached=%u\n",config.width,config.height,
               config.output_width,config.output_height,unsigned(fsr_warm->Ready()));
-            std::fflush(out);
           }
           if(!fsr_active||(warm_requested&&!fsr_warm->Running())){
             if(fsr_active){
@@ -1464,36 +1670,63 @@ bool Observe(FILE* out,unsigned cycle,Controls& control,const fs::path& root) {
               }
             }
             const auto hint=policy.Hint(control.model);
+            Bl3LiveSession::Log(out,"stage=runtime-create\n");
             batch_run=new PrivateRun(hint,model);
             Bl3LiveSession::Log(out,"route cycle=%u upscaler=%s model_hint=%u\n",cycle,
               model==FsrModel::full_navi2?"FSR4-Navi2":model==FsrModel::full?"FSR4-INT8":fsr_active?"FSR":"DLSS",unsigned(hint));
-            std::fflush(out);
             route_time=GetTickCount64();
+            // A device alone does not establish a usable scene in ECHO.
+            stock_scene=true;
             route_ready=true;
           }
         }
       }
     }
-    if(logging&&!report.sustained&&report.Due(now,snapshot))logging=report.Write(out,now,snapshot,"checkpoint");
     if(!started&&snapshot.Progress(1)){
       control.panel.Toast();
       started=true;
-      Bl3LiveSession::Log(out,"scene-before-upscale planned=%u returned=%u\n",in_place_frames.load(),in_place_returns.load());
       control.panel.Provider(fsr_active?batch_run->stream.Provider():nullptr);
       if(fsr_active)Bl3LiveSession::Log(out,"fsr-provider=%s ready_to_route_ms=%llu\n",batch_run->stream.Provider(),now-route_time);
-      Bl3LiveSession::Log(out,"switch cycle=%u request_to_route_ms=%llu\n",cycle,now-control.requested_at);
-      std::fflush(out);
+      Bl3LiveSession::Log(out,"scene input dxgi=%u motion_requests=%u\n",scene_dxgi.load(),motion_requests.load());
+      Bl3LiveSession::Log(out,"Active | %s %ux%u -> %ux%u | cycle=%u startup=%llu ms\n",
+        fsr_active?"FSR":"DLSS",snapshot.width,snapshot.height,snapshot.outw,snapshot.outh,cycle,now-control.requested_at);
     }
     if(!tensor_reported&&started&&fsr_active&&control.panel.Int8()&&snapshot.routed>=16){
       Bl3LiveSession::Log(out,"fsr-tensor-passes=%u\n",batch_run->stream.TensorPasses());
-      std::fflush(out);tensor_reported=true;
+      tensor_reported=true;
     }
-    const auto state=!started?(route_ready.load()?(now>route_time+2000?L"Waiting for scene":L"Starting"):
+    const bool paused=stock_scene.load();
+    if(paused!=was_paused){
+      was_paused=paused;
+      resume_time=now;
+      Bl3LiveSession::Log(out,"scene cycle=%u ms=%llu stock=%u stock_reads=%u routed=%u\n",
+        cycle,now-wait_begin,unsigned(paused),stock_reads.load(),snapshot.routed);
+    }
+    if(!view_lock.test_and_set(std::memory_order_acquire)){
+      if(stock_view.token>cycle_base&&stock_view.token!=view.token){
+        view=stock_view;
+        last_view_time=now;
+      }
+      view_lock.clear(std::memory_order_release);
+    }
+    const bool bypass=(paused||!identified)&&view.token&&now-last_view_time<250&&
+      cursor.load()-view.token<4;
+    if(!started&&now>=nextDiagnostic){
+      nextDiagnostic=now+15000;
+      Bl3LiveSession::Log(out,"scene wait builds=%u motion_requests=%u init=%u valid=%u bound=%u decoded=%u boundary=%u format=%u dxgi=%u blocked=%llx candidate=%llx chain=%llx,%llx,%llx,%llx\n",
+        snapshot.builds,motion_requests.load(),view.init,view.valid,view.bound,unsigned(view.decoded),view.boundary,view.format,scene_dxgi.load(),view.blocked,view.candidate,view.chain[0],view.chain[1],view.chain[2],view.chain[3]);
+    }
+    const bool nativeAA=native_aa_seen.load();
+    if(nativeAA!=lastAA){
+      Bl3LiveSession::Log(out,"native AA cycle=%u enabled=%u builds=%u\n",cycle,unsigned(nativeAA),snapshot.builds);
+      lastAA=nativeAA;
+    }
+    const auto state=nativeAA?L"Turn off in-game anti-aliasing":bypass?L"ON - upscaler paused":paused?L"ON - waiting for scene":!started?(route_ready.load()?(now>route_time+2000?L"Waiting for scene":L"Starting"):
       !identified?L"Waiting for scene":fsr_active?L"Preparing FSR":L"Loading"):L"ON";
     control.panel.Support(runtime_device->Active(),fsr_active&&warm_requested&&fsr_warm->Running());
     control.panel.Preparation(fsr_active&&fsr_warm->Running(),control.panel.Int8(),GetTickCount64()-control.warm_at);
-    const auto key=control.panel.Poll(snapshot,state,control.Name(),started);
-    if(!started&&((route_time&&now>route_time+5000)||(!identified&&now>wait_begin+15000))){
+    const auto key=control.panel.Poll(paused?Live::Snapshot{}:snapshot,state,control.Name(),started||bypass||nativeAA,bypass&&!nativeAA?view.active:0);
+    if(!started&&route_time&&!paused&&now>(std::max)(route_time,resume_time)+5000){
       Bl3LiveSession::Log(out,"scene-timeout builds=%u foreground=%u\n",
         snapshot.builds,unsigned(Bl3Panel::Foreground()!=nullptr));
       sampling_done=true;
@@ -1509,25 +1742,37 @@ bool Observe(FILE* out,unsigned cycle,Controls& control,const fs::path& root) {
       sampling_done=true;
     }
   }
-  report.Write(out,GetTickCount64(),Snapshot(),"stopping");
+  report.Write(out,GetTickCount64(),Snapshot(),"Stopping");
+  // No scene was admitted, so no RHI marker can acknowledge shutdown.
+  if(scene_start.CancelEmpty(cycle)){
+    armed=false;
+    no_scene=true;
+    closed=1;
+    render_retired.store(true,std::memory_order_release);
+  }
   // Only the RHI thread can drain owners. Timeout never authorizes reuse.
   const auto deadline=GetTickCount64()+10000;
-  while(!failed.load()&&!render_retired.load()&&GetTickCount64()<deadline)Sleep(1);
+  bool delayed=false;
+  while(!failed.load()&&!render_retired.load()){
+    control.panel.Poll({},L"Stopping",control.Name(),false);
+    if(!delayed&&GetTickCount64()>=deadline){
+      report.Write(out,GetTickCount64(),Snapshot(),"awaiting-rhi");
+      delayed=true;
+    }
+    Sleep(8);
+  }
+  Bl3LiveSession::Log(out,"menu-guard suspended=%u early-drains=%u\n",
+    suspended_views.exchange(0),early_drains.exchange(0));
   armed=false;
-  const bool detached=MH_DisableHook(MH_ALL_HOOKS)==MH_OK;
+  const bool detached=SetRenderHooks(false);
   const auto final=Snapshot(detached);
-  report.Write(out,GetTickCount64(),final,"live");
+  report.Write(out,GetTickCount64(),final,"Stopped");
   if(final.retired&&final.skipped)
     Bl3LiveSession::Log(out,"pre-prepare skips entry=%u identity=%u drain=%u inputs=%u output=%u\n",
       skipped_stage[0],skipped_stage[1],skipped_stage[2],skipped_stage[3],skipped_stage[4]);
-  Bl3LiveSession::Log(out,"scene-before-upscale final planned=%u returned=%u\n",in_place_frames.load(),in_place_returns.load());
-  const auto in=observed_input.load(),display=observed_display.load();
-  Bl3LiveSession::Log(out,"mode=%u viewport_reads=%u input=%ux%u display=%ux%u refused=%u\n",
-    requested_mode.load(),fraction_hits.load(),unsigned(in),unsigned(in>>32),
-    unsigned(display),unsigned(display>>32),unsigned(no_scene.load()));
-  const bool empty=no_scene.load()&&final.retired&&final.detached&&!final.hooks&&!final.submitted&&
+  const bool empty=no_scene.load()&&final.retired&&final.detached&&!final.submitted&&
     !final.retained&&!final.failed&&!final.busy&&!final.order&&!final.replays&&!final.unmatched;
-  if(empty){control.reopen=false;control.refused=!control.cancelled;}
+  if(empty)control.refused=!control.cancelled&&!control.reopen;
   if(!(final.CanRestart()||empty)||!Restart())return false;
   route_ready=false;
   if(auto* device=scene_device.exchange(nullptr))device->Release();
@@ -1543,54 +1788,73 @@ DWORD WINAPI Start(void*) noexcept {
     if(!n||n>=MAX_PATH)return 1;
     const auto path=fs::path(exe).parent_path()/L"BL3Upscaler.log";
     image_base=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    FILE* out=nullptr;
-    out=_wfsopen(path.c_str(),L"w+b",_SH_DENYWR);
-    if(!out)out=_wfsopen(L"NUL",L"wb",_SH_DENYNO);
-    if(!out)return 1;
-    if(!ImageMatches(image_base)){Bl3LiveSession::Log(out,"%s","image-refused\n");std::fclose(out);return 1;}
-    Bl3LiveSession::Log(out,"%s","BL3 Upscaler 0.9 Beta, F9 opens settings by default\n");
-    std::fflush(out);
+    wchar_t temp[MAX_PATH+1]{};
+    const DWORD len=GetTempPathW(MAX_PATH+1,temp);
+    FILE* out=Bl3LiveSession::OpenLog(path.parent_path(),len&&len<=MAX_PATH?temp:L"");
+
+    std::unique_ptr<FILE,decltype(&std::fclose)> log_owner(out,&std::fclose);
+    Bl3LiveSession::Log(out,"startup stage=image-check\n");
+    if(!ImageMatches(image_base)){Bl3LiveSession::Log(out,"%s","image-refused\n");return 1;}
+    overlay::Install(out);
+    movie_layout=MatchesImage(BCRYPT_SHA256_ALG_HANDLE,image_base+0x2011690,48,
+      "caa54244e7c32762b63cc285c8dd9395437e8c8fa27249a7dea3c4786deb9c91")&&
+      MatchesImage(BCRYPT_SHA256_ALG_HANDLE,image_base+0x2013540,12,
+      "8cb47702461775169432661115aa9089139d30c72122a0e57809ebbda9250885")&&
+      ReadWord(image_base+0x4f652e0+0x60)==image_base+0x2013540;
     const auto root=path.parent_path();
+    Bl3LiveSession::Log(out,"stage=settings\n");
+    Controls control(root,out);
+    unsigned previous=0;
+    for(;;){
+      const auto api=Graph::Renderer(image_base,ReadWord);
+      if(api!=previous){
+        previous=api;
+        control.panel.Renderer(api);
+        Bl3LiveSession::Log(out,"renderer=DX%u options=%s\n",api,api==12?"enabled":"locked");
+      }
+      if(api==12)break;
+      if(PlayingMovie())control.panel.MovieSuspend();
+      else control.panel.Poll({},L"Off",control.Name(),false);
+      control.panel.WaitInput();
+    }
 #ifdef BL3_STANDALONE
+    Bl3LiveSession::Log(out,"stage=runtime-extraction\n");
     if(!PrepareRuntime(root/L"BL3Upscaler-runtime")){
       Bl3LiveSession::Log(out,"runtime extraction failed error=%lu\n",GetLastError());
-      std::fclose(out);return 1;
+      return 1;
     }
 #endif
-    Controls control(root,out);
     cache_path=(root/L"BL3Upscaler-cache").wstring();
     feature_path=(root/L"BL3Upscaler-runtime").wstring();
     if(!ReadShader(101,root/L"BL3Upscaler-runtime"/L"convert_compute_taau.cso",shader.data(),3532,
        "8bc808a83f649c3a1f0fc5edec83c70ea29a8bbb17d4b032aa1f501783a1dc48")) {
-      Bl3LiveSession::Log(out,"%s","shader-refused\n");std::fclose(out);return 1;
+      Bl3LiveSession::Log(out,"%s","shader-refused\n");return 1;
     }
     if(!ReadShader(102,root/L"BL3Upscaler-runtime"/L"scene_recovery.cso",recovery_shader.data(),1676,
        "bc46b14e93f409f574ebfbe42244e9a70d6594a28fb49529a13604ce2f0f3156")){
-      Bl3LiveSession::Log(out,"%s","recovery-shader-refused\n");std::fclose(out);return 1;
+      Bl3LiveSession::Log(out,"%s","recovery-shader-refused\n");return 1;
     }
     fsr_warm=new FsrWarmup;
     runtime_device=new private_output::DeviceRuntime(cache_path.c_str(),feature_path.c_str());
     output_pool=new ScenePool;
     CreateDirectoryW(cache_path.c_str(),nullptr);
-    if(!control.Wait(out,&root)){std::fclose(out);return 1;}
+    if(!control.Wait(out,&root)){return 1;}
     for(unsigned cycle=1;;++cycle){
       if(!ImageMatches(image_base)){Bl3LiveSession::Log(out,"%s","image-refused\n");break;}
       requested_mode=control.panel.Mode();
       control.refused=false;control.cancelled=false;
       Bl3LiveSession::Log(out,"live-start cycle=%u upscaler=%s preset_hint=%ls mode=%u warm=%u\n",
         cycle,control.panel.Int8()?"FSR4-INT8":control.panel.Fsr()?"FSR":"DLSS",control.panel.Fsr()?L"-":control.Name(),requested_mode.load(),unsigned(runtime_device->Ready()));
-      std::fflush(out);
       const bool restart=Observe(out,cycle,control,root);
       if(restart&&(control.cancelled||control.reopen))
         Bl3LiveSession::Log(out,"switch cycle=%u drain_ms=%llu\n",cycle,GetTickCount64()-control.requested_at);
       Bl3LiveSession::Log(out,"%s",restart?"stock ready\n":"restart-refused\n");
-      std::fflush(out);
       if(!restart){Beep(440,300);break;}
       if(control.reopen&&Bl3Panel::Foreground())continue;
       control.panel.Toast();
       control.Wait(out);
     }
-    std::fclose(out);
+
     return 0;
   }catch(...){return 1;}
 }

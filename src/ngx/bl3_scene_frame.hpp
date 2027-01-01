@@ -2,6 +2,7 @@
 #include "private_output/conversion_math.hpp"
 #include <cstdint>
 #include <bit>
+#include <algorithm>
 #include <cstring>
 
 namespace bl3::ngx {
@@ -77,16 +78,20 @@ struct Bl3SceneFrame {
     return uint32_t(expected)&&(expected>>32)&&expected==active&&expected==display&&
            !origin&&!display_origin&&!aa;
   }
+  bool SameAspect() const noexcept {
+    const auto x=uint64_t(display[0])*active[1],y=uint64_t(display[1])*active[0];
+    return (x>y?x-y:y-x)<(std::max)(display[0],display[1]);
+  }
   bool Upscaling() const noexcept {
     return active[0]&&active[1]&&display[0]>active[0]&&display[1]>active[1]&&
-      uint64_t(display[0])*active[1]==uint64_t(display[1])*active[0];
+      SameAspect();
   }
   // Includes DLAA (active==display): a same-resolution supersampling pass still
   // needs the NGX temporal path and its jitter/exposure inputs, so it must not
   // be rejected by the strict "display > active" upscale check.
   bool Supersampling() const noexcept {
     return active[0]&&active[1]&&display[0]>=active[0]&&display[1]>=active[1]&&
-      uint64_t(display[0])*active[1]==uint64_t(display[1])*active[0];
+      SameAspect();
   }
   static std::optional<Bl3SceneFrame> Decode(std::span<const uint8_t> view,
       Size render,Size allocation,Size unscaled) noexcept {

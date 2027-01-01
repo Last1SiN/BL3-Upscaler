@@ -545,9 +545,10 @@ struct Bl3TaauGraphBoundary {
       desc[2*i]=uint32_t(*w);desc[2*i+1]=uint32_t(*w>>32);
     }
     if(!desc[5]||!desc[6]||desc[5]>uint32_t(display)||desc[6]>display>>32||
-       desc[7]||desc[9]!=0x10000||uint16_t(desc[10])!=1||desc[11]!=10||
+       desc[7]||desc[9]!=0x10000||uint16_t(desc[10])!=1||(desc[11]!=9&&desc[11]!=10)||
        ((desc[12]|desc[13])&0x80000000u))return {};
     desc[5]=uint32_t(display);desc[6]=uint32_t(display>>32);
+    desc[11]=10; // Always give NGX/FSR a separate RGBA16F output.
     desc[13]|=0x10000; // FindFree + 0xb00 builds the per-mip UAVs
     static constexpr wchar_t name[]=L"BL3UpscalerScene";
     const auto label=reinterpret_cast<uintptr_t>(name);
