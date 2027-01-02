@@ -287,7 +287,7 @@ class EngineEvaluation final {
     if(!reuse&&FAILED(device_->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,allocator_.Get(),nullptr,
        IID_PPV_ARGS(&list_))))return false;
     // Sample one in 32 ordered submissions. No extra queue submit or wait.
-    if(profile&&stream_&&!reuse)OpenTimer();
+    if(profile&&stream_&&!timer_attempted_){timer_attempted_=true;OpenTimer();}
     timed_=profile&&timer_ready_&&((stream_->Next()-1)%32==0);
     Stamp(0);
     constexpr std::array formats{DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R32_FLOAT,
@@ -566,7 +566,7 @@ class EngineEvaluation final {
   Ptr<ID3D12Resource> times_;
   UINT64 frequency_=0;
   bool camera_reset_=false;
-  bool timed_=false,timer_ready_=false;
+  bool timed_=false,timer_ready_=false,timer_attempted_=false;
   void Stamp(UINT index) {
     if(timed_)list_->EndQuery(timer_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,index);
   }

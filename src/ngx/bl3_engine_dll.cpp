@@ -9,6 +9,9 @@
 #include "bl3_no_aa_graph.hpp"
 #include "bl3_live_session.hpp"
 #include "bl3_panel.hpp"
+#ifdef BL3_DIAGNOSTICS
+#include "bl3_gpu_samples.hpp"
+#endif
 #include "bl3_scene_queue.hpp"
 #include "bl3_scene_recovery.hpp"
 
@@ -154,6 +157,18 @@ bool PlayingMovie() noexcept {
     ReadWord(player+0x10)==image_base+0x4f652e0&&
     ReadWord(player+0xa0).value_or(0)!=0;
 }
+#ifdef BL3_DIAGNOSTICS
+const char* OutputMode(unsigned color){
+  switch(color){
+    case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:
+    case DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020:return "HDR10";
+    case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:
+    case DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709:return "SDR";
+    case DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709:return "scRGB";
+    default:return "unknown";
+  }
+}
+#endif
 struct Row {
   uint64_t aa{},origin{},end{},jitter{},projection{},state{};
   std::array<uint64_t,3> extent{},metadata{};
@@ -309,6 +324,9 @@ bool VerifiedProvider(HANDLE file) noexcept {
 }
 bool LoadFsr(const fs::path& root){
   if(fsr_api.create)return true;
+#ifdef BL3_STANDALONE
+  if(!ExtractProvider(root/L"BL3Upscaler-runtime",Provider::fsr))return false;
+#endif
   const auto dll=root/L"BL3Upscaler-runtime"/L"amd_fidelityfx_upscaler_dx12.dll";
   const auto file=CreateFileW(dll.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
   if(file==INVALID_HANDLE_VALUE)return false;
@@ -378,7 +396,13 @@ std::optional<unsigned> drain_slot;
 // the native-TAA seed (backup upscale) is skipped so each frame has one writer.
 std::atomic<bool> ngx_ok{};
 using Model=private_output::ModelHint;
+#ifdef BL3_DIAGNOSTICS
+GpuSamples gpuSamples;
+#endif
 struct PrivateRun {
+#ifdef BL3_DIAGNOSTICS
+  std::array<unsigned,4> sampleEpoch{};
+#endif
   PrivateRun(Model hint,FsrModel model):stream(hint,runtime_device,fsr_active?&fsr_api:nullptr,model){}
   EngineStream stream;
   std::array<std::unique_ptr<EngineEvaluation>,4> owners{};
@@ -394,6 +418,13 @@ struct PrivateRun {
     while(pending) {
       auto& first=owners[head];
       if(!first->Finish())break;
+#ifdef BL3_DIAGNOSTICS
+      if(sampleEpoch[head]){
+        std::array<uint64_t,3> sample{};
+        if(first->GpuNanoseconds(sample))gpuSamples.Add(sampleEpoch[head],sample);
+        sampleEpoch[head]=0;
+      }
+#endif
       ngx_ok.store(true,std::memory_order_relaxed);
       ++completed;
       --pending;
@@ -521,8 +552,16 @@ void RunPrivate(Recording& r,const Row& row,uintptr_t c) noexcept {
   const bool direct=!row.composed;
   const bool reset=direct!=run.direct_input||run.reset_after_recovery||data.frame.cut||!run.submitted||run.previous+1u!=data.frame.number||row.state!=run.view_state;
   r.entered_prepare=true;
+#ifdef BL3_DIAGNOSTICS
+  const auto epoch=gpuSamples.epoch.load();
+  run.sampleEpoch[(run.head+run.pending)%4]=epoch;
+#endif
   if(!owner||!owner->PrepareAfterDrain(queue,r.inputs,data,shader,cache_path.c_str(),feature_path.c_str(),
+#ifdef BL3_DIAGNOSTICS
+      reset,r.states,true,epoch!=0)){
+#else
       reset,r.states,true,false)){
+#endif
     if constexpr(async_scene){if(!row.seeded)recover();}
     run.blocked=true;return;
   }
@@ -631,6 +670,9 @@ struct StartupView {
   Row scratch{};
   uint64_t active{},display{};
   std::atomic<uint64_t> lastView{};
+#ifdef BL3_DIAGNOSTICS
+  std::atomic<uint64_t> firstView{};
+#endif
   void Capture(uintptr_t view,uintptr_t velocity){
     if(!requested.load()||device.load()||reading.test_and_set())return;
     if(requested.load()&&view>=65536&&view<0x00007fffffff0000ULL&&
@@ -642,6 +684,9 @@ struct StartupView {
       auto extent=[](uint64_t size){
         return uint32_t(size)>=320&&uint32_t(size)<=16384&&(size>>32)>=180&&(size>>32)<=16384;
       };
+#ifdef BL3_DIAGNOSTICS
+      if(!firstView.load()&&extent(output))firstView=output;
+#endif
       lastView=output;
       if(extent(input)&&extent(output)&&Graph::MainGeometry(input,output,overlay::OutputSize())){
         const auto aa=uint32_t(Word(view+0x1a10));
@@ -1354,202 +1399,7 @@ void PrimeConversion(ID3D12Device* device,FILE* out){
   }
   Bl3LiveSession::Log(out,"conversion-cache hit=%u stored=%u\n",unsigned(ready->hit),unsigned(saved));
 }
-RuntimeConfig WarmSize(unsigned mode,uint64_t input,uint64_t output){
-  const auto units=Live::Units(mode);
-  const auto w=uint32_t(output),h=uint32_t(output>>32);
-  return {units?w*units/12:uint32_t(input),units?h*units/12:uint32_t(input>>32),w,h};
-}
-
-struct Controls {
-  std::wstring settings;
-  Bl3Panel panel;
-  Model model=Model::automatic;
-  bool reopen{},refused{},cancelled{};
-  ULONGLONG requested_at{};
-
-  ULONGLONG movie_start{};
-  unsigned movie_builds{},movie_sent{},movie_routed{},movie_shifts{};
-  bool Movie(FILE* out,unsigned cycle) {
-    const bool playing=PlayingMovie();
-    if(playing==movie_observed.load())return playing;
-    const auto now=GetTickCount64();
-    const auto s=Snapshot();
-    if(playing){
-      movie_start=now;movie_builds=s.builds;movie_sent=s.submitted;
-      movie_routed=s.routed;movie_shifts=s.shifted;
-      movie_observed=true;
-      if(armed.load())stock_scene=true;
-      panel.Suspend();
-      Bl3LiveSession::Log(out,"movie-start cycle=%u builds=%u submitted=%u routed=%u queue=private\n",
-        cycle,s.builds,s.submitted,s.routed);
-    }else{
-      movie_observed=false;
-      Bl3LiveSession::Log(out,"movie-end cycle=%u ms=%llu builds=%u shifted=%u submitted=%u routed=%u\n",
-        cycle,now-movie_start,s.builds-movie_builds,s.shifted-movie_shifts,s.submitted-movie_sent,
-        s.routed-movie_routed);
-    }
-    return playing;
-  }
-
-  explicit Controls(const fs::path& root,FILE* log):settings(SettingsPath(root,log)),
-    panel(log,settings,reinterpret_cast<const uint32_t*>(image_base+Graph::kRenderFrame)){
-    wchar_t value[32]{};
-    GetPrivateProfileStringW(L"DLSS",L"Model",L"Auto",value,32,settings.c_str());
-    if(!_wcsicmp(value,L"M"))model=Model::m;
-    if(!_wcsicmp(value,L"L"))model=Model::l;
-    if(!_wcsicmp(value,L"K"))model=Model::k;
-  }
-  const wchar_t* Name()const noexcept {
-    return model==Model::automatic?L"Auto":model==Model::m?L"M":model==Model::l?L"L":L"K";
-  }
-  void Next(FILE* out) noexcept {
-    const int choice=panel.TakeChoice();
-    constexpr Model order[]={Model::automatic,Model::m,Model::l,Model::k};
-    if(choice>=0&&unsigned(choice)<std::size(order))model=order[choice];
-    else model=order[(unsigned(model)+1)%std::size(order)];
-    const auto saved=WritePrivateProfileStringW(L"DLSS",L"Model",Name(),settings.c_str());
-    Bl3LiveSession::Log(out,"model-request=%ls saved=%u\n",Name(),unsigned(saved!=0));
-  }
-  Microsoft::WRL::ComPtr<ID3D12Device> preload_device;
-  RuntimeConfig preload_config{};
-  ULONGLONG preload_at{},warm_at{};
-  bool watch_ngx{},watch_fsr{},preload_int8{};
-  FsrModel warming{};
-  FsrModel SelectedModel()const{
-    if(!panel.Int8())return FsrModel::automatic;
-    // The full provider can dispatch without optimized tensor kernels.
-    return FsrModel::full_navi2;
-  }
-  void Preload(ID3D12Device* device,const fs::path& root,FILE* out){
-    warm_at=preload_at=GetTickCount64();
-    Bl3LiveSession::Log(out,"stage=adapter\n");
-    const auto policy=Identify(device,out,&panel);
-    panel.Hardware(policy.nvidia,policy.legacy_rtx,policy.allow_int8);
-    Bl3LiveSession::Log(out,"stage=ngx-init\n");
-    const bool ngx=!panel.Fsr()&&policy.nvidia&&runtime_device->Start(device);
-    const bool int8=policy.allow_int8;
-    preload_int8=int8;
-    const auto config=WarmSize(panel.Mode(),startup_view.active,startup_view.display);
-    // Avoid loading a second GPU provider on a DLSS-only launch.
-    Bl3LiveSession::Log(out,"stage=fsr-selection\n");
-    const bool fsr=panel.Fsr()&&LoadFsr(root);
-    panel.Support(runtime_device->Active(),fsr);
-    watch_ngx=ngx;watch_fsr=fsr;warming=FsrModel::automatic;
-    if(panel.Int8()&&int8)warming=FsrModel::full_navi2;
-    preload_device=device;preload_config=config;
-    if(fsr)fsr_warm->Start(device,fsr_api,config,warming);
-    Bl3LiveSession::Log(out,"stage=conversion-cache\n");
-    PrimeConversion(device,out);
-    Bl3LiveSession::Log(out,"startup ngx=%u fsr=%u int8=%u config=%ux%u->%ux%u\n",
-      unsigned(ngx),unsigned(fsr),unsigned(int8),config.width,config.height,config.output_width,config.output_height);
-  }
-  void CheckPreload(FILE* out,bool activate){
-    if(runtime_device->Failed()&&watch_ngx)panel.Hardware(false,false,preload_int8);
-    panel.Support(runtime_device->Active(),watch_fsr&&preload_device!=nullptr);
-    panel.Preparation(watch_fsr&&fsr_warm->Running(),warming!=FsrModel::automatic,GetTickCount64()-warm_at);
-    if(!preload_device)return;
-    const auto elapsed=GetTickCount64()-preload_at;
-    if(watch_ngx&&!runtime_device->Loading()){
-      watch_ngx=false;
-      Bl3LiveSession::Log(out,"startup ngx_ready=%u elapsed_ms=%llu\n",unsigned(runtime_device->Ready()),elapsed);
-    }
-    if(watch_fsr&&!fsr_warm->Running()){
-      watch_fsr=false;
-      if(warming==FsrModel::automatic){
-        panel.AutoProvider(fsr_warm->Provider());
-        Bl3LiveSession::Log(out,"startup fsr_auto=%s\n",fsr_warm->Provider()?fsr_warm->Provider():"unavailable");
-      }
-      Bl3LiveSession::Log(out,"startup fsr_ready=%u model=%u elapsed_ms=%llu create_ms=%llu record_ms=%llu\n",
-        unsigned(fsr_warm->Ready()),unsigned(warming),elapsed,fsr_warm->create_ms,fsr_warm->record_ms);
-      if(warming!=FsrModel::automatic&&!activate){
-        warming=FsrModel::automatic;
-        warm_at=GetTickCount64();
-        fsr_warm->Start(preload_device.Get(),fsr_api,preload_config,warming);
-        watch_fsr=true;
-      }
-    }
-    if(activate||(!watch_fsr&&!watch_ngx))preload_device.Reset();
-  }
-  bool Wait(FILE* out,const fs::path* root=nullptr) {
-    // Only the first wait restores user intent. A rejected start must not loop.
-    bool restore=root&&panel.SavedEnabled();
-    bool pending=false;
-    if(root&&!restore){
-      Bl3LiveSession::Log(out,"idle | UI only until first enable\n");
-      panel.Deferred(true);
-      while(!pending){
-        if(!Movie(out,0)){
-          const auto action=panel.Poll({},L"Off",Name(),true);
-          if(action==Bl3Panel::Action::toggle){pending=true;requested_at=GetTickCount64();}
-          else if(action==Bl3Panel::Action::preset)Next(out);
-        }
-        if(!pending)panel.WaitInput();
-      }
-      panel.Deferred(false);
-    }
-    auto logViewport=[&]{
-      const auto size=overlay::OutputSize(),seen=startup_view.lastView.load();
-      Bl3LiveSession::Log(out,"viewport=%ux%u last_view=%ux%u\n",unsigned(size),unsigned(size>>32),unsigned(seen),unsigned(seen>>32));
-    };
-    auto nextCheck=GetTickCount64()+5000;
-    auto* builder=reinterpret_cast<void*>(image_base+Graph::kBuilder);
-    if(root){
-      const auto status=MH_Initialize();
-      if((status!=MH_OK&&status!=MH_ERROR_ALREADY_INITIALIZED)||
-         !Prepare(Graph::kNeedsMotion,NeedsSceneMotion,motion_query)||
-         !Prepare(Graph::kBuilder,OnBuild,build)||MH_ApplyQueued()!=MH_OK){
-        Bl3LiveSession::Log(out,"%s","startup device detection failed\n");
-        return false;
-      }
-      startup_view.requested=true;
-    }
-    for(;;){
-      if(Movie(out,0)){panel.WaitInput();continue;}
-      // Use the device owning an actual game texture, independent of the
-      // API configured for the next launch or DLLs loaded by other overlays.
-      if(root&&startup_view.device.load()){
-        startup_view.requested=false;
-        if(MH_DisableHook(builder)!=MH_OK||
-           MH_DisableHook(reinterpret_cast<void*>(image_base+Graph::kNeedsMotion))!=MH_OK)return false;
-        Bl3LiveSession::Log(out,"startup motion requests=%u\n",motion_requests.load());
-        while(startup_view.reading.test())Sleep(1);
-        auto* device=startup_view.device.exchange(nullptr);
-        logViewport();
-        Preload(device,*root,out);
-        device->Release();
-        Bl3LiveSession::Log(out,"%s","renderer=DX12 verified=1\n");
-      }
-      const bool checking=root&&startup_view.requested.load();
-      if(checking&&GetTickCount64()>=nextCheck){
-        Bl3LiveSession::Log(out,"startup wait views=%u missing_motion=%u motion_requests=%u\n",
-          startup_view.views.load(),startup_view.missing_motion.load(),motion_requests.load());
-        logViewport();
-        nextCheck=GetTickCount64()+15000;
-      }
-      const auto state=checking&&(pending||restore)?(native_aa_seen.load()?L"Turn off in-game anti-aliasing":L"Waiting for DX12 scene"):refused?L"OFF - mode unavailable":L"Off";
-      const auto action=panel.Poll({},state,Name(),true);
-      if(root)CheckPreload(out,false);
-      if(action==Bl3Panel::Action::toggle){
-        if(restore||pending){
-          if(restore)panel.SaveEnabled(false);
-          restore=pending=false;
-        }else{
-          pending=true;requested_at=GetTickCount64();
-        }
-      }
-      if(!checking&&(pending||restore)&&Bl3Panel::Foreground()){
-        if(pending)panel.SaveEnabled(true);
-        if(restore){
-          requested_at=GetTickCount64();
-          Bl3LiveSession::Log(out,"%s","startup restore Enabled=1\n");
-        }
-        return true;
-      }
-      if(action==Bl3Panel::Action::preset)Next(out);
-      panel.WaitInput();
-    }
-  }
-};
+#include "bl3_controls.inl"
 
 // Called with MinHook disabled, after the render owner acknowledged release
 // and every ordered marker (including the last empty one) returned phase 3.
@@ -1623,12 +1473,22 @@ bool Observe(FILE* out,unsigned cycle,Controls& control,const fs::path& root) {
   StockView view{};
   bool lastAA=false;
   ULONGLONG nextDiagnostic=GetTickCount64()+2000;
+#ifdef BL3_DIAGNOSTICS
+  ULONGLONG fpsStart=0;
+  unsigned fpsFrames=0,fpsRoutes=0,fpsChange=0,fpsSamples=0;
+#endif
   control.panel.Toast();
   while(!sampling_done.load()&&!failed.load()){
     control.panel.WaitInput();
     const auto now=GetTickCount64();
     const auto snapshot=Snapshot();
-    if(control.Movie(out,cycle)){resume_time=now;continue;}
+    if(control.Movie(out,cycle)){
+#ifdef BL3_DIAGNOSTICS
+      if(fpsStart)gpuSamples.Rotate(false);
+      fpsStart=0;
+#endif
+      resume_time=now;continue;
+    }
     if(!route_ready.load()){
       if(auto device=scene_device.load()){
         if(!identified){
@@ -1638,7 +1498,9 @@ bool Observe(FILE* out,unsigned cycle,Controls& control,const fs::path& root) {
           PrimeConversion(device,out);
           identified=true;
           control.panel.Hardware(policy.nvidia&&runtime_device->Compatible(device)&&!runtime_device->Failed(),policy.legacy_rtx,policy.allow_int8);
-          if(!control.panel.Fsr()&&runtime_device->Cold())runtime_device->Start(device);
+          if(!control.panel.Fsr()&&runtime_device->Cold()&&!StartDlss(device,root,out)){
+            control.panel.Hardware(false,policy.legacy_rtx,policy.allow_int8);
+          }
         }
         if(!control.panel.Fsr()&&runtime_device->Loading()&&now-device_seen>30000){
           Bl3LiveSession::Log(out,"%s","ngx-timeout fallback=stock\n");
@@ -1707,6 +1569,35 @@ bool Observe(FILE* out,unsigned cycle,Controls& control,const fs::path& root) {
       tensor_reported=true;
     }
     const bool paused=stock_scene.load();
+#ifdef BL3_DIAGNOSTICS
+    const auto output=overlay::OutputStatus();
+    // Bound file I/O to the first 30 seconds after activation or an output change.
+    if(output.changes!=fpsChange)fpsSamples=0;
+    const bool measure=started&&!paused&&fpsSamples<15&&Bl3Panel::Foreground();
+    if(!measure||output.changes!=fpsChange){
+      if(fpsStart)gpuSamples.Rotate(false);
+      fpsStart=0;
+    }
+    if(measure){
+      if(!fpsStart||now-fpsStart>=2000){
+        const auto gpu=gpuSamples.Rotate(true);
+        if(fpsStart){
+          ++fpsSamples;
+          if(gpu.count){
+            const auto ms=1e-6/double(gpu.count);
+            Bl3LiveSession::Log(out,"gpu output=%s provider=%s samples=%u prepare_ms=%.4f evaluate_ms=%.4f finish_ms=%.4f\n",
+              OutputMode(output.color),fsr_active?"FSR":"DLSS",gpu.count,
+              gpu.ns[0]*ms,gpu.ns[1]*ms,gpu.ns[2]*ms);
+          }
+          const double rate=1000.0/double(now-fpsStart);
+          Bl3LiveSession::Log(out,"fps output=%s space=%d format=%u sync=%u ms=%llu present=%.2f routed=%.2f source=%ux%u display=%ux%u\n",
+            OutputMode(output.color),int(output.color),output.format,output.sync,now-fpsStart,(output.presents-fpsFrames)*rate,(snapshot.routed-fpsRoutes)*rate,
+            snapshot.width,snapshot.height,snapshot.outw,snapshot.outh);
+        }
+        fpsStart=now;fpsFrames=output.presents;fpsRoutes=snapshot.routed;fpsChange=output.changes;
+      }
+    }
+#endif
     if(paused!=was_paused){
       was_paused=paused;
       resume_time=now;
@@ -1755,6 +1646,9 @@ bool Observe(FILE* out,unsigned cycle,Controls& control,const fs::path& root) {
       sampling_done=true;
     }
   }
+#ifdef BL3_DIAGNOSTICS
+  gpuSamples.Rotate(false);
+#endif
   report.Write(out,GetTickCount64(),Snapshot(),"Stopping");
   // No scene was admitted, so no RHI marker can acknowledge shutdown.
   if(scene_start.CancelEmpty(cycle)){
@@ -1767,7 +1661,7 @@ bool Observe(FILE* out,unsigned cycle,Controls& control,const fs::path& root) {
   const auto deadline=GetTickCount64()+10000;
   bool delayed=false;
   while(!failed.load()&&!render_retired.load()){
-    control.panel.Poll({},L"Stopping",control.Name(),false);
+    control.panel.Poll({},delayed?L"Waiting for render thread":L"Stopping",control.Name(),false);
     if(!delayed&&GetTickCount64()>=deadline){
       report.Write(out,GetTickCount64(),Snapshot(),"awaiting-rhi");
       delayed=true;
@@ -1808,7 +1702,7 @@ DWORD WINAPI Start(void*) noexcept {
     std::unique_ptr<FILE,decltype(&std::fclose)> log_owner(out,&std::fclose);
     Bl3LiveSession::Log(out,"startup stage=image-check\n");
     if(!ImageMatches(image_base)){Bl3LiveSession::Log(out,"%s","image-refused\n");return 1;}
-    overlay::Install(out);
+    if(!overlay::Install(out)){Bl3LiveSession::Log(out,"UI unavailable, staying stock\n");return 1;}
     movie_layout=MatchesImage(BCRYPT_SHA256_ALG_HANDLE,image_base+0x2011690,48,
       "caa54244e7c32762b63cc285c8dd9395437e8c8fa27249a7dea3c4786deb9c91")&&
       MatchesImage(BCRYPT_SHA256_ALG_HANDLE,image_base+0x2013540,12,
@@ -1816,8 +1710,12 @@ DWORD WINAPI Start(void*) noexcept {
       ReadWord(image_base+0x4f652e0+0x60)==image_base+0x2013540;
     const auto root=path.parent_path();
     Bl3LiveSession::Log(out,"stage=settings\n");
+#ifdef BL3_DIAGNOSTICS
+    Bl3LiveSession::Log(out,"diagnostics=on\n");
+#endif
     Controls control(root,out);
     unsigned previous=0;
+    auto nextOutputLog=GetTickCount64()+15000;
     for(;;){
       const auto api=Graph::Renderer(image_base,ReadWord);
       if(api!=previous){
@@ -1825,18 +1723,19 @@ DWORD WINAPI Start(void*) noexcept {
         control.panel.Renderer(api);
         Bl3LiveSession::Log(out,"renderer=DX%u options=%s\n",api,api==12?"enabled":"locked");
       }
-      if(api==12)break;
+      if(api==12){
+        if(overlay::Status().chains)break;
+        if(GetTickCount64()>=nextOutputLog){
+          Bl3LiveSession::Log(out,"DX12 waiting for swap chain hr=%08x\n",unsigned(overlay::Status().error));
+          nextOutputLog=GetTickCount64()+30000;
+        }
+        Sleep(16);
+        continue;
+      }
       if(PlayingMovie())control.panel.MovieSuspend();
       else control.panel.Poll({},L"Off",control.Name(),false);
       control.panel.WaitInput();
     }
-#ifdef BL3_STANDALONE
-    Bl3LiveSession::Log(out,"stage=runtime-extraction\n");
-    if(!PrepareRuntime(root/L"BL3Upscaler-runtime")){
-      Bl3LiveSession::Log(out,"runtime extraction failed error=%lu\n",GetLastError());
-      return 1;
-    }
-#endif
     cache_path=(root/L"BL3Upscaler-cache").wstring();
     feature_path=(root/L"BL3Upscaler-runtime").wstring();
     if(!ReadShader(101,root/L"BL3Upscaler-runtime"/L"convert_compute_taau.cso",shader.data(),3532,
@@ -1851,7 +1750,7 @@ DWORD WINAPI Start(void*) noexcept {
     runtime_device=new private_output::DeviceRuntime(cache_path.c_str(),feature_path.c_str());
     output_pool=new ScenePool;
     CreateDirectoryW(cache_path.c_str(),nullptr);
-    if(!control.Wait(out,&root)){return 1;}
+    if(!control.Wait(out,&root))control.Unavailable(out);
     for(unsigned cycle=1;;++cycle){
       if(!ImageMatches(image_base)){Bl3LiveSession::Log(out,"%s","image-refused\n");break;}
       requested_mode=control.panel.Mode();
@@ -1862,7 +1761,7 @@ DWORD WINAPI Start(void*) noexcept {
       if(restart&&(control.cancelled||control.reopen))
         Bl3LiveSession::Log(out,"switch cycle=%u drain_ms=%llu\n",cycle,GetTickCount64()-control.requested_at);
       Bl3LiveSession::Log(out,"%s",restart?"stock ready\n":"restart-refused\n");
-      if(!restart){Beep(440,300);break;}
+      if(!restart)control.Unavailable(out);
       if(control.reopen&&Bl3Panel::Foreground())continue;
       control.panel.Toast();
       control.Wait(out);

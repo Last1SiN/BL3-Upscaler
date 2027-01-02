@@ -19,6 +19,9 @@ struct Frame {
   std::array<Layer,3> layers{}; // counters, panel, virtual cursor
 };
 struct Pointer {POINT pos{}; bool down{},pressed{},software{};};
+HWND OutputWindow() noexcept;
+struct OutputInfo {unsigned changes,format,presents,sync,color;HRESULT resize;};
+OutputInfo OutputStatus() noexcept;
 uint64_t OutputSize() noexcept;
 void Publish(Frame frame) noexcept;
 void Hide() noexcept;

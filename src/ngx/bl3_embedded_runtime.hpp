@@ -31,7 +31,9 @@ static bool EnsureRuntime(const fs::path& file,unsigned id){
   SetLastError(error);
   return false;
 }
-static bool PrepareRuntime(const fs::path& dir){
+enum class Provider { dlss, fsr };
+static bool ExtractProvider(const fs::path& dir,Provider provider){
   if(!CreateDirectoryW(dir.c_str(),nullptr)&&GetLastError()!=ERROR_ALREADY_EXISTS)return false;
-  return EnsureRuntime(dir/L"nvngx_dlss.dll",105)&&EnsureRuntime(dir/L"amd_fidelityfx_upscaler_dx12.dll",106);
+  return provider==Provider::dlss?EnsureRuntime(dir/L"nvngx_dlss.dll",105):
+    EnsureRuntime(dir/L"amd_fidelityfx_upscaler_dx12.dll",106);
 }

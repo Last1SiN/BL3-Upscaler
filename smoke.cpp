@@ -104,7 +104,17 @@ struct PanelSmoke {
   }
 };
 }
+#include "bl3_gpu_samples.hpp"
 int wmain(){
+  bl3::ngx::GpuSamples samples;
+  samples.Rotate(true);
+  const auto firstEpoch=samples.epoch.load();
+  samples.Add(firstEpoch,{10,20,30});
+  if(samples.Rotate(true).count!=1)return 83;
+  samples.Add(firstEpoch,{40,50,60});
+  samples.Add(samples.epoch.load(),{1,2,3});
+  const auto second=samples.Rotate(false);
+  if(second.count!=1||second.ns[1]!=2||samples.epoch.load())return 84;
   if(GetModuleHandleW(L"d3d12.dll"))return 9;
   BYTE test[20]{},ref[20]{};
   X3DAudioInitialize(3,343.5f,test);
@@ -151,12 +161,14 @@ int wmain(){
   wprintf(L"device hr=%08x\n",unsigned(hr));
   if(FAILED(hr))return 8;
   const auto dir=fs::path(L"test-runtime-"+std::to_wstring(GetCurrentProcessId()));
-  if(!fs::create_directory(dir)||!PrepareRuntime(dir))return 5;
+  if(!fs::create_directory(dir)||!ExtractProvider(dir,Provider::dlss))return 5;
+  if(fs::exists(dir/"amd_fidelityfx_upscaler_dx12.dll"))return 81;
+  if(!ExtractProvider(dir,Provider::fsr))return 82;
   auto path=dir/"nvngx_dlss.dll";
   auto before=fs::last_write_time(path);
-  if(!PrepareRuntime(dir)||before!=fs::last_write_time(path))return 6;
+  if(!ExtractProvider(dir,Provider::dlss)||before!=fs::last_write_time(path))return 6;
   fs::resize_file(path,100);
-  if(!PrepareRuntime(dir)||fs::file_size(path)<=100)return 7;
+  if(!ExtractProvider(dir,Provider::dlss)||fs::file_size(path)<=100)return 7;
   const auto ini=fs::absolute(dir/"settings.ini").wstring();
   if(!WritePrivateProfileStringW(L"Upscaling",L"FSR",L"2",ini.c_str()))return 15;
   if(!WritePrivateProfileStringW(L"Overlay",L"Height",L"579",ini.c_str())||

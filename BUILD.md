@@ -1,4 +1,4 @@
-# BL3 Upscaler 0.9.4 Beta source
+# BL3 Upscaler 0.9.5-test1 source
 
 Standalone build for Windows x64. The runtime DLLs are embedded unchanged.
 
@@ -17,6 +17,17 @@ cmake --build build --config Release --target bl3engine
 The generator uses the NVIDIA driver to build SM 86, 89 and 120 kernels offline. Driver 621.12 produced the reference packs. Check sizes and hashes in bl3_engine_dll.cpp and bl3_full_tensor.hpp if rebuilding on another driver.
 
 Install build/Release/X3DAudio1_7.dll next to Borderlands3.exe. Build the optional standalone_check target and run it from build/Release to verify audio forwarding, D3D12 device creation and extraction.
+
+## Standalone regression tests
+
+Build both test targets after configuring the project. Run on Windows with DX11 and DX12 support.
+
+```powershell
+cmake --build build --config Release --target standalone_check ui_check
+ctest --test-dir build -C Release --output-on-failure
+```
+
+For instrumented builds configure a separate build directory with -DBL3_DIAGNOSTICS=ON. This enables DXGI color tracking, window and viewport logging and GPU timings. The sampler records up to fifteen two-second intervals per output configuration. The tests use hidden windows and synthetic input. They do not verify the game's loading screen or HDR performance.
 
 ## Source and third-party components
 

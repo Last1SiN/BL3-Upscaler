@@ -23,10 +23,57 @@ std::atomic<HWND> active{};
 std::atomic<ULONGLONG> interactiveUntil{};
 std::atomic<int> dx{},dy{};
 std::atomic<uint64_t> outputSize{};
+std::atomic<unsigned> changes{},outputFormat{},presents{},syncInterval{};
+std::atomic<HRESULT> lastResize{};
+std::atomic<HWND> outputWindow{};
+std::atomic<unsigned> colorSpace{UINT_MAX};
+std::atomic<IDXGISwapChain*> lastOutput{};
+#ifdef BL3_DIAGNOSTICS
+constexpr GUID colorKey{0xd24fc5ec,0xf521,0x4443,{0x8e,0x47,0x61,0xbc,0xd1,0xc0,0x92,0x30}};
+using ColorFn=HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain3*,DXGI_COLOR_SPACE_TYPE);
+ColorFn setColor{};
+HRESULT STDMETHODCALLTYPE OnColor(IDXGISwapChain3* sc,DXGI_COLOR_SPACE_TYPE color){
+  const HRESULT hr=setColor(sc,color);
+  if(SUCCEEDED(hr)){
+    sc->SetPrivateData(colorKey,sizeof(color),&color);
+    if(sc==lastOutput.load()&&colorSpace.exchange(unsigned(color))!=unsigned(color))++changes;
+  }
+  return hr;
+}
+#endif
 void TrackOutput(IDXGISwapChain* sc){
   DXGI_SWAP_CHAIN_DESC desc{};
-  if(SUCCEEDED(sc->GetDesc(&desc))&&desc.OutputWindow&&desc.BufferDesc.Width>=320&&desc.BufferDesc.Height>=180)
+  if(SUCCEEDED(sc->GetDesc(&desc))&&desc.OutputWindow&&desc.BufferDesc.Width>=320&&desc.BufferDesc.Height>=180){
+    // A tool or video window can present and resize independently of the game.
+    const HWND current=outputWindow.load();
+    if(current&&desc.OutputWindow!=current&&IsWindow(current)&&
+       (GetForegroundWindow()!=desc.OutputWindow||GetAncestor(desc.OutputWindow,GA_ROOT)!=desc.OutputWindow))return;
     outputSize=uint64_t(desc.BufferDesc.Height)<<32|desc.BufferDesc.Width;
+    outputFormat=unsigned(desc.BufferDesc.Format);
+    outputWindow=desc.OutputWindow;
+#ifdef BL3_DIAGNOSTICS
+    unsigned color=UINT_MAX;
+    UINT bytes=sizeof color;
+    if(FAILED(sc->GetPrivateData(colorKey,&bytes,&color)))color=UINT_MAX;
+    colorSpace=color;
+#endif
+    lastOutput=sc;
+    ++changes;
+  }
+}
+void Presented(IDXGISwapChain* sc,UINT sync,UINT flags){
+  if(flags&DXGI_PRESENT_TEST)return;
+  // A secondary chain may have been resized most recently. Prefer the presenting window.
+  if(sc!=lastOutput.load()){
+    TrackOutput(sc);
+    if(sc!=lastOutput.load())return;
+  }
+#ifdef BL3_DIAGNOSTICS
+  syncInterval.store(sync,std::memory_order_relaxed);
+  presents.fetch_add(1,std::memory_order_relaxed);
+#else
+  (void)sync;
+#endif
 }
 std::atomic<unsigned> presses{};
 std::atomic<bool> rawButtons{};
@@ -192,12 +239,15 @@ struct UI12 {
     return queue->Signal(fence.Get(),serial);
   }
   bool Drain(){
-    if(!serial||fence->GetCompletedValue()>=serial)return true;
+    if(!serial)return true;
+    const auto completed=fence->GetCompletedValue();
+    if(completed==UINT64_MAX)return false;
+    if(completed>=serial)return true;
     HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     if(!event)return false;
     bool ok=SUCCEEDED(fence->SetEventOnCompletion(serial,event))&&WaitForSingleObject(event,2000)==WAIT_OBJECT_0;
     CloseHandle(event);
-    return ok;
+    return ok&&fence->GetCompletedValue()!=UINT64_MAX;
   }
 };
 // DX11 uses an isolated deferred context to display the DX12 requirement.
@@ -338,12 +388,16 @@ void Before(IDXGISwapChain* chain,UINT flags){
 HRESULT STDMETHODCALLTYPE OnPresent(IDXGISwapChain* chain,UINT sync,UINT flags){
   if(inside)return present(chain,sync,flags);
   inside=true;Before(chain,flags);
-  const auto result=present(chain,sync,flags);inside=false;return result;
+  const auto result=present(chain,sync,flags);
+  if(result==S_OK)Presented(chain,sync,flags);
+  inside=false;return result;
 }
 HRESULT STDMETHODCALLTYPE OnPresent1(IDXGISwapChain1* chain,UINT sync,UINT flags,const DXGI_PRESENT_PARAMETERS* params){
   if(inside)return present1(chain,sync,flags,params);
   inside=true;Before(chain,flags);
-  const auto result=present1(chain,sync,flags,params);inside=false;return result;
+  const auto result=present1(chain,sync,flags,params);
+  if(result==S_OK)Presented(chain,sync,flags);
+  inside=false;return result;
 }
 void Drain(){
   std::lock_guard guard(renderer->lock);
@@ -352,12 +406,14 @@ void Drain(){
 HRESULT STDMETHODCALLTYPE OnResize(IDXGISwapChain* sc,UINT count,UINT w,UINT h,DXGI_FORMAT fmt,UINT flags){
   Drain();
   auto result=resize(sc,count,w,h,fmt,flags);
+  if(sc==lastOutput.load())lastResize=result;
   if(SUCCEEDED(result))TrackOutput(sc);
   return result;
 }
 HRESULT STDMETHODCALLTYPE OnResize1(IDXGISwapChain3* sc,UINT count,UINT w,UINT h,DXGI_FORMAT fmt,UINT flags,const UINT* nodes,IUnknown*const* queues){
   Drain();
   auto result=resize1(sc,count,w,h,fmt,flags,nodes,queues);
+  if(sc==lastOutput.load())lastResize=result;
   if(SUCCEEDED(result))TrackOutput(sc);
   if(SUCCEEDED(result)&&queues&&count){
     ComPtr<ID3D12CommandQueue> q;
@@ -367,14 +423,17 @@ HRESULT STDMETHODCALLTYPE OnResize1(IDXGISwapChain3* sc,UINT count,UINT w,UINT h
   }
   return result;
 }
-template<class T> bool Hook(void* obj,int slot,T fn,T& original){
+template<class T> bool HookTarget(void* target,T fn,T& original){
   if(original)return true;
-  void* target=(*reinterpret_cast<void***>(obj))[slot];
+  if(!target)return false;
   void* next{};
   if(MH_CreateHook(target,reinterpret_cast<void*>(fn),&next)!=MH_OK)return false;
   original=reinterpret_cast<T>(next);
   if(MH_EnableHook(target)==MH_OK)return true;
   original=nullptr;MH_RemoveHook(target);return false;
+}
+template<class T> bool Hook(void* obj,int slot,T fn,T& original){
+  return HookTarget((*reinterpret_cast<void***>(obj))[slot],fn,original);
 }
 std::mutex hookLock;
 void Attach(IUnknown* owner,IDXGISwapChain* sc){
@@ -393,6 +452,9 @@ void Attach(IUnknown* owner,IDXGISwapChain* sc){
   ComPtr<IDXGISwapChain3> sc3;
   if(!Hook(sc,13,OnResize,resize)||!Hook(sc,8,OnPresent,present)){error=E_FAIL;return;}
   if(SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc3)))){
+#ifdef BL3_DIAGNOSTICS
+    Hook(sc3.Get(),38,OnColor,setColor);
+#endif
     Hook(sc3.Get(),39,OnResize1,resize1);
     Hook(sc3.Get(),22,OnPresent1,present1);
   }
@@ -410,17 +472,49 @@ HRESULT STDMETHODCALLTYPE OnCreateHwnd(IDXGIFactory2* self,IUnknown* owner,HWND 
   if(SUCCEEDED(hr)&&out)Attach(owner,*out);
   return hr;
 }
+// Observe the game's factory without initializing DXGI on our worker thread.
+decltype(&CreateDXGIFactory) factory0{};
+decltype(&CreateDXGIFactory1) factory1{};
+decltype(&CreateDXGIFactory2) factory2{};
+HRESULT ObserveFactory(HRESULT hr,void** out){
+  if(SUCCEEDED(hr)&&out&&*out){
+    ComPtr<IDXGIFactory2> factory;
+    if(SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&factory)))){
+      std::lock_guard guard(hookLock);
+      if(!Hook(factory.Get(),10,OnCreate,create)||!Hook(factory.Get(),15,OnCreateHwnd,createHwnd))
+        error=E_FAIL;
+    }
+  }
+  return hr;
+}
+HRESULT WINAPI OnFactory0(REFIID id,void** out){return ObserveFactory(factory0(id,out),out);}
+HRESULT WINAPI OnFactory1(REFIID id,void** out){return ObserveFactory(factory1(id,out),out);}
+HRESULT WINAPI OnFactory2(UINT flags,REFIID id,void** out){return ObserveFactory(factory2(flags,id,out),out);}
 } // namespace
 bool Install(FILE* log) noexcept {
   static Renderer* storage=new Renderer;
   renderer=storage;
   const auto status=MH_Initialize();
-  ComPtr<IDXGIFactory2> factory;
-  const bool ok=(status==MH_OK||status==MH_ERROR_ALREADY_INITIALIZED)&&
-    SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))&&
-    Hook(factory.Get(),10,OnCreate,create)&&Hook(factory.Get(),15,OnCreateHwnd,createHwnd);
+  if(status!=MH_OK&&status!=MH_ERROR_ALREADY_INITIALIZED)return false;
+  // Keep the module containing the hook targets resident for the process lifetime.
+  static const auto dxgi=LoadLibraryExW(L"dxgi.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if(!dxgi)return false;
+  auto address=[](const char* name){return reinterpret_cast<void*>(GetProcAddress(dxgi,name));};
+  auto* a=address("CreateDXGIFactory");
+  auto* b=address("CreateDXGIFactory1");
+  auto* c=address("CreateDXGIFactory2");
+  const bool ok=HookTarget(a,OnFactory0,factory0)&&HookTarget(b,OnFactory1,factory1)&&
+    HookTarget(c,OnFactory2,factory2);
+  if(!ok){
+    if(factory1)MH_DisableHook(b);
+    if(factory0)MH_DisableHook(a);
+  }
   Bl3LiveSession::Log(log,"In-game UI | DXGI factory hooks=%u\n",unsigned(ok));
   return ok;
+}
+HWND OutputWindow() noexcept {return outputWindow.load();}
+OutputInfo OutputStatus() noexcept {
+  return {changes.load(),outputFormat.load(),presents.load(),syncInterval.load(),colorSpace.load(),lastResize.load()};
 }
 uint64_t OutputSize() noexcept {return outputSize.load();}
 void Publish(Frame frame) noexcept {
