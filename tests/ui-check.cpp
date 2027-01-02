@@ -28,6 +28,7 @@ int main(int argc,char** argv){
  const bool legacy=argc>1&&argv[1][0]=='0';
  host=CreateWindowExW(WS_EX_NOACTIVATE,L"STATIC",L"",WS_POPUP,-12000,0,1920,1080,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
  if(!host||!overlay::Install(stderr))return 2;
+ if(overlay::HasD3D12Output())return 36;
  ComPtr<IDXGIFactory4> factory;if(legacy){
    ComPtr<IDXGIFactory> original;
    TEST(CreateDXGIFactory(IID_PPV_ARGS(&original)));
@@ -49,6 +50,7 @@ int main(int argc,char** argv){
   desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;desc.BufferCount=2;desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;desc.OutputWindow=host;desc.Windowed=TRUE;
   ComPtr<IDXGISwapChain> chain;TEST(factory->CreateSwapChain(d11.Get(),&desc,&chain));TEST(chain.As(&sc));
  }
+ if(overlay::HasD3D12Output()==legacy)return 37;
  WritePrivateProfileStringW(L"Overlay",L"AlwaysFPS",L"0",L".\\ui-check.ini");
  UINT frame=0;Bl3Panel panel(stderr,L".\\ui-check.ini",&frame);
  panel.Renderer(legacy?11:12);panel.Adapter(L"Test GPU");panel.Hardware(true,false,true);panel.Support(true,false);

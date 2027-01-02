@@ -1714,42 +1714,7 @@ DWORD WINAPI Start(void*) noexcept {
     Bl3LiveSession::Log(out,"diagnostics=on\n");
 #endif
     Controls control(root,out);
-    unsigned previous=0;
-    auto nextOutputLog=GetTickCount64()+15000;
-    for(;;){
-      const auto api=Graph::Renderer(image_base,ReadWord);
-      if(api!=previous){
-        previous=api;
-        control.panel.Renderer(api);
-        Bl3LiveSession::Log(out,"renderer=DX%u options=%s\n",api,api==12?"enabled":"locked");
-      }
-      if(api==12){
-        if(overlay::Status().chains)break;
-        if(GetTickCount64()>=nextOutputLog){
-          Bl3LiveSession::Log(out,"DX12 waiting for swap chain hr=%08x\n",unsigned(overlay::Status().error));
-          nextOutputLog=GetTickCount64()+30000;
-        }
-        Sleep(16);
-        continue;
-      }
-      if(PlayingMovie())control.panel.MovieSuspend();
-      else control.panel.Poll({},L"Off",control.Name(),false);
-      control.panel.WaitInput();
-    }
-    cache_path=(root/L"BL3Upscaler-cache").wstring();
-    feature_path=(root/L"BL3Upscaler-runtime").wstring();
-    if(!ReadShader(101,root/L"BL3Upscaler-runtime"/L"convert_compute_taau.cso",shader.data(),3532,
-       "8bc808a83f649c3a1f0fc5edec83c70ea29a8bbb17d4b032aa1f501783a1dc48")) {
-      Bl3LiveSession::Log(out,"%s","shader-refused\n");return 1;
-    }
-    if(!ReadShader(102,root/L"BL3Upscaler-runtime"/L"scene_recovery.cso",recovery_shader.data(),1676,
-       "bc46b14e93f409f574ebfbe42244e9a70d6594a28fb49529a13604ce2f0f3156")){
-      Bl3LiveSession::Log(out,"%s","recovery-shader-refused\n");return 1;
-    }
-    fsr_warm=new FsrWarmup;
-    runtime_device=new private_output::DeviceRuntime(cache_path.c_str(),feature_path.c_str());
-    output_pool=new ScenePool;
-    CreateDirectoryW(cache_path.c_str(),nullptr);
+    control.WaitForOutput(out);
     if(!control.Wait(out,&root))control.Unavailable(out);
     for(unsigned cycle=1;;++cycle){
       if(!ImageMatches(image_base)){Bl3LiveSession::Log(out,"%s","image-refused\n");break;}

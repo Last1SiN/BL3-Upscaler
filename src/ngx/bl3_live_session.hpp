@@ -31,7 +31,7 @@ struct Bl3LiveSession {
       FILE* f=_wfsopen(path.c_str(),L"a+b",_SH_DENYWR);
       if(!f)continue;
       if(!std::setvbuf(f,nullptr,_IONBF,0)&&!std::fseek(f,0,SEEK_END)&&
-         Log(f,"BL3 Upscaler 0.9.5-test1 | session started | local time | PID %lu | log=%s\n",
+         Log(f,"BL3 Upscaler 0.9.5-test2 | session started | local time | PID %lu | log=%s\n",
              pid,location==0?"main":location==1?"alternate":"temp")>0)return f;
       std::fclose(f);
     }

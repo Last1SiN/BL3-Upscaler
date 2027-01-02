@@ -20,6 +20,7 @@ struct Frame {
 };
 struct Pointer {POINT pos{}; bool down{},pressed{},software{};};
 HWND OutputWindow() noexcept;
+bool HasD3D12Output() noexcept;
 struct OutputInfo {unsigned changes,format,presents,sync,color;HRESULT resize;};
 OutputInfo OutputStatus() noexcept;
 uint64_t OutputSize() noexcept;

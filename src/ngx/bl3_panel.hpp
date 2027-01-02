@@ -310,7 +310,7 @@ class Bl3Panel {
     }else if(renderer_!=12){
       if(open_){
         box(0,0,w,D(32),blue);
-        text(D(12),4,w-D(56),L"BL3 Upscaler  0.9.5-test1",fg);
+        text(D(12),4,w-D(56),L"BL3 Upscaler  0.9.5-test2",fg);
         text(w-D(33),4,D(33),L"X",fg,DT_CENTER);
         text(D(12),44,w-D(24),renderer_==11?L"DirectX 11 detected":L"Waiting for the game",dim);
         text(D(12),73,w-D(24),RendererMessage(),fg);
@@ -325,7 +325,7 @@ class Bl3Panel {
       box(0,0,D(3),h,blue);text(D(12),5,w-D(20),buf,fg);
     }else{
       const int pad=D(12),split=w*39/100;
-      box(0,0,w,D(32),blue);text(pad,4,w-D(60),L"BL3 Upscaler  0.9.5-test1",fg);
+      box(0,0,w,D(32),blue);text(pad,4,w-D(60),L"BL3 Upscaler  0.9.5-test2",fg);
       text(w-D(33),4,D(33),L"X",fg,DT_CENTER);
       const auto item=[&](int id,int y,const wchar_t* label,const wchar_t* value,bool fixed=false){
         text(pad,y,split-pad,label,fg);
@@ -342,7 +342,7 @@ class Bl3Panel {
         text(x,39,width,tabs[i],selected?fg:dim,DT_CENTER);
       }
       if(tab_==2){
-        text(pad,80,w-2*pad,L"BL3 Upscaler  0.9.5-test1",fg);
+        text(pad,80,w-2*pad,L"BL3 Upscaler  0.9.5-test2",fg);
         text(pad,108,w-2*pad,L"Development: OpenAI Codex and DeepSeek",fg);
         text(pad,134,w-2*pad,L"Design, testing & QA: Last1SiN",dim);
         text(pad,170,w-2*pad,L"Third-party components",fg);

@@ -1,4 +1,4 @@
-# BL3 Upscaler 0.9.5-test1
+# BL3 Upscaler 0.9.5-test2
 
 [English](README.md) · [Русский](README_RU.md)
 

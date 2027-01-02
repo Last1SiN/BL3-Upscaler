@@ -25,7 +25,7 @@ std::atomic<int> dx{},dy{};
 std::atomic<uint64_t> outputSize{};
 std::atomic<unsigned> changes{},outputFormat{},presents{},syncInterval{};
 std::atomic<HRESULT> lastResize{};
-std::atomic<HWND> outputWindow{};
+std::atomic<HWND> outputWindow{}, dx12Window{};
 std::atomic<unsigned> colorSpace{UINT_MAX};
 std::atomic<IDXGISwapChain*> lastOutput{};
 #ifdef BL3_DIAGNOSTICS
@@ -41,6 +41,7 @@ HRESULT STDMETHODCALLTYPE OnColor(IDXGISwapChain3* sc,DXGI_COLOR_SPACE_TYPE colo
   return hr;
 }
 #endif
+constexpr GUID queueKey{0x7135cabc,0xba52,0x4ab4,{0x87,0x1a,0xd3,0x4c,0x5c,0x25,0x83,0x2a}};
 void TrackOutput(IDXGISwapChain* sc){
   DXGI_SWAP_CHAIN_DESC desc{};
   if(SUCCEEDED(sc->GetDesc(&desc))&&desc.OutputWindow&&desc.BufferDesc.Width>=320&&desc.BufferDesc.Height>=180){
@@ -48,17 +49,24 @@ void TrackOutput(IDXGISwapChain* sc){
     const HWND current=outputWindow.load();
     if(current&&desc.OutputWindow!=current&&IsWindow(current)&&
        (GetForegroundWindow()!=desc.OutputWindow||GetAncestor(desc.OutputWindow,GA_ROOT)!=desc.OutputWindow))return;
+    DWORD process=0;
+    GetWindowThreadProcessId(desc.OutputWindow,&process);
+    if(process!=GetCurrentProcessId()||GetAncestor(desc.OutputWindow,GA_ROOT)!=desc.OutputWindow)return;
+    ComPtr<ID3D12CommandQueue> queue;
+    UINT bytes=sizeof(void*);
+    const bool directQueue=SUCCEEDED(sc->GetPrivateData(queueKey,&bytes,queue.GetAddressOf()))&&queue;
     outputSize=uint64_t(desc.BufferDesc.Height)<<32|desc.BufferDesc.Width;
     outputFormat=unsigned(desc.BufferDesc.Format);
     outputWindow=desc.OutputWindow;
 #ifdef BL3_DIAGNOSTICS
     unsigned color=UINT_MAX;
-    UINT bytes=sizeof color;
-    if(FAILED(sc->GetPrivateData(colorKey,&bytes,&color)))color=UINT_MAX;
+    UINT colorBytes=sizeof color;
+    if(FAILED(sc->GetPrivateData(colorKey,&colorBytes,&color)))color=UINT_MAX;
     colorSpace=color;
 #endif
     lastOutput=sc;
     ++changes;
+    dx12Window.store(directQueue?desc.OutputWindow:nullptr);
   }
 }
 void Presented(IDXGISwapChain* sc,UINT sync,UINT flags){
@@ -316,7 +324,7 @@ struct Renderer {
 // Keep rendering resources alive until process exit, never issue driver
 // calls from DLL_PROCESS_DETACH. No retained reference to any backbuffer.
 Renderer* renderer{};
-constexpr GUID queueKey{0x7135cabc,0xba52,0x4ab4,{0x87,0x1a,0xd3,0x4c,0x5c,0x25,0x83,0x2a}};
+
 HRESULT Renderer::Render(IDXGISwapChain* chain,const Frame& frame){
   DXGI_SWAP_CHAIN_DESC desc{};
   CHECK_UI(chain->GetDesc(&desc));
@@ -414,13 +422,13 @@ HRESULT STDMETHODCALLTYPE OnResize1(IDXGISwapChain3* sc,UINT count,UINT w,UINT h
   Drain();
   auto result=resize1(sc,count,w,h,fmt,flags,nodes,queues);
   if(sc==lastOutput.load())lastResize=result;
-  if(SUCCEEDED(result))TrackOutput(sc);
   if(SUCCEEDED(result)&&queues&&count){
     ComPtr<ID3D12CommandQueue> q;
     bool same=queues[0]&&SUCCEEDED(queues[0]->QueryInterface(IID_PPV_ARGS(&q)));
     for(UINT i=1;i<count;i++)same=same&&queues[i]==queues[0];
     sc->SetPrivateDataInterface(queueKey,same?q.Get():nullptr);
   }
+  if(SUCCEEDED(result))TrackOutput(sc);
   return result;
 }
 template<class T> bool HookTarget(void* target,T fn,T& original){
@@ -513,6 +521,10 @@ bool Install(FILE* log) noexcept {
   return ok;
 }
 HWND OutputWindow() noexcept {return outputWindow.load();}
+bool HasD3D12Output() noexcept {
+  const auto window=dx12Window.load();
+  return window&&IsWindow(window);
+}
 OutputInfo OutputStatus() noexcept {
   return {changes.load(),outputFormat.load(),presents.load(),syncInterval.load(),colorSpace.load(),lastResize.load()};
 }

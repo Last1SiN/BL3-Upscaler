@@ -15,6 +15,24 @@ RuntimeConfig WarmSize(unsigned mode,uint64_t input,uint64_t output){
   return {units?w*units/12:uint32_t(input),units?h*units/12:uint32_t(input>>32),w,h};
 }
 
+bool PrepareEngine(const fs::path& root,FILE* out){
+  cache_path=(root/L"BL3Upscaler-cache").wstring();
+  feature_path=(root/L"BL3Upscaler-runtime").wstring();
+  if(!ReadShader(101,root/L"BL3Upscaler-runtime"/L"convert_compute_taau.cso",shader.data(),3532,
+     "8bc808a83f649c3a1f0fc5edec83c70ea29a8bbb17d4b032aa1f501783a1dc48")) {
+    Bl3LiveSession::Log(out,"%s","shader-refused\n");return false;
+  }
+  if(!ReadShader(102,root/L"BL3Upscaler-runtime"/L"scene_recovery.cso",recovery_shader.data(),1676,
+     "bc46b14e93f409f574ebfbe42244e9a70d6594a28fb49529a13604ce2f0f3156")){
+    Bl3LiveSession::Log(out,"%s","recovery-shader-refused\n");return false;
+  }
+  fsr_warm=new FsrWarmup;
+  runtime_device=new private_output::DeviceRuntime(cache_path.c_str(),feature_path.c_str());
+  output_pool=new ScenePool;
+  CreateDirectoryW(cache_path.c_str(),nullptr);
+  return true;
+}
+
 struct Controls {
   std::wstring settings;
   Bl3Panel panel;
@@ -125,6 +143,38 @@ struct Controls {
     }
     if(activate||(!watch_fsr&&!watch_ngx))preload_device.Reset();
   }
+  void WaitForOutput(FILE* out){
+    constexpr ULONGLONG outputGraceMs=10000;
+    unsigned previous=0;
+    ULONGLONG deadline=0;
+    bool stock=false;
+    for(;;){
+      const auto api=Graph::Renderer(image_base,ReadWord);
+      if(api!=previous){
+        previous=api;
+        panel.Renderer(api);
+        deadline=api==12?GetTickCount64()+outputGraceMs:0;
+        stock=false;
+        Bl3LiveSession::Log(out,"renderer=DX%u options=%s\n",api,api==12?"pending output":"locked");
+      }
+      if(api==12&&overlay::HasD3D12Output()){
+        Bl3LiveSession::Log(out,"DX12 output ready late=%u\n",unsigned(stock));
+        return;
+      }
+      if(api==12&&!stock&&GetTickCount64()>=deadline){
+        stock=true;
+        const auto status=overlay::Status();
+        Bl3LiveSession::Log(out,"DX12 output unavailable, staying stock chains=%u hr=%08x\n",
+          status.chains,unsigned(status.error));
+      }
+      if(PlayingMovie())panel.MovieSuspend();
+      else panel.Poll({},api!=12?L"Off":stock?L"Off - DX12 output unavailable":L"Waiting for DX12 output",
+        Name(),false);
+      // A chain created later can restore normal startup from stock mode.
+      if(stock)Sleep(100);
+      else panel.WaitInput();
+    }
+  }
   [[noreturn]] void Unavailable(FILE* out){
     panel.BlockActivation();
     panel.Toast();
@@ -150,6 +200,7 @@ struct Controls {
       }
       panel.Deferred(false);
     }
+    if(root&&!PrepareEngine(*root,out))return false;
     auto logViewport=[&]{
       const auto size=overlay::OutputSize(),seen=startup_view.lastView.load();
 #ifdef BL3_DIAGNOSTICS
