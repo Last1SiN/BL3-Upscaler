@@ -1,4 +1,4 @@
-# BL3 Upscaler 0.9.5-test2
+# BL3 Upscaler 0.9.5 Beta
 
 [English](README.md) · [Русский](README_RU.md)
 

@@ -1,10 +1,10 @@
-# BL3 Upscaler 0.9.5-test2
+# BL3 Upscaler 0.9.5 Beta
 
 [English](README.md) · [Русский](README_RU.md)
 
 Adds NVIDIA DLSS, DLAA and AMD FSR to Borderlands 3. Press **F9** to switch upscalers, change quality settings or pick a DLSS preset while you play.
 
-I tested 0.9.4 on a GeForce RTX 5070 Ti. It's still in beta because I haven't tested it on Radeon hardware yet.
+I tested 0.9.5 on a GeForce RTX 5070 Ti. It's still in beta because I haven't tested it on Radeon hardware yet.
 
 ## Installation
 

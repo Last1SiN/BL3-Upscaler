@@ -1,4 +1,4 @@
-# BL3 Upscaler 0.9.5-test2 source
+# BL3 Upscaler 0.9.5 Beta source
 
 Standalone build for Windows x64. The runtime DLLs are embedded unchanged.
 

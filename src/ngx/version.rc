@@ -1,7 +1,7 @@
 #include <windows.h>
 1 VERSIONINFO
-FILEVERSION 0,9,5,2
-PRODUCTVERSION 0,9,5,2
+FILEVERSION 0,9,5,0
+PRODUCTVERSION 0,9,5,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_DLL
 BEGIN
@@ -11,8 +11,8 @@ BEGIN
   BEGIN
    VALUE "FileDescription", "BL3 Upscaler"
    VALUE "ProductName", "BL3 Upscaler"
-   VALUE "FileVersion", "0.9.5-test2"
-   VALUE "ProductVersion", "0.9.5-test2"
+   VALUE "FileVersion", "0.9.5 Beta"
+   VALUE "ProductVersion", "0.9.5 Beta"
    VALUE "OriginalFilename", "X3DAudio1_7.dll"
   END
  END

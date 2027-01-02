@@ -1,5 +1,12 @@
 # BL3 Upscaler changelog
 
+## 0.9.5 Beta
+
+- Updated DXGI startup to use the factory created by the game.
+- The game keeps rendering normally if the mod cannot attach to the DX12 output.
+- DLSS and FSR files are extracted only when needed.
+- Shader and cache setup waits until upscaling is enabled.
+
 ## 0.9.4 Beta
 
 - Fixed upscaling getting stuck on “Waiting for scene” when using launch options such as `-nostartupmovies`.
